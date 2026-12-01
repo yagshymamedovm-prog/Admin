@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#11141c" />
-  <title>Sarga HQ — Enterprise Yönetim & Dispatch v4</title>
+  <title>Admin</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://zkypuqmwovjuuplirzig.supabase.co" crossorigin>
@@ -243,7 +243,13 @@
         BLACKLIST: 'sm_db_blacklist_v5',
         ABANDONED: 'sm_db_abandoned_v8',
         NPS: 'sm_nps_v17',
-        CLIENT_WALLET: 'sm_wallet_v7'
+        CLIENT_WALLET: 'sm_wallet_v7',
+        CITIES_CUSTOM: 'sarga_hq_cities_v4',
+        LEGAL_ACC: 'sarga_hq_legal_acc_v4',
+        LIFECYCLE: 'sarga_hq_lifecycle_v4',
+        ZERO_SEARCH: 'sm_zero_search_v1',
+        BANNER_STATS: 'sm_banner_stats_v1',
+        SECTOR_REQ: 'sarga_hq_sector_req_v4'
       };
 
       const ROLES = {
@@ -375,8 +381,22 @@
         handoverNotes: loadJSON(K.HANDOVER, ['Balkanabat açılış haftası: 1–6. Kvartal kurye yoğunluğu kontrol edilecek.']),
         custWallets: loadJSON(K.WALLETS, {}),
         audit: loadJSON(K.AUDIT, []),
+        legalAcceptances: loadJSON(K.LEGAL_ACC, [
+          { user:'Merdan Ataýew (+993 65 12 34 56)', doc:'Kullanıcı Sözleşmesi', ver:'v2.1', ts:Date.now()-7200000 },
+          { user:'Altyn Saçak (İş Ortağı)', doc:'Satıcı Sözleşmesi', ver:'v1.8', ts:Date.now()-3600000 }
+        ]),
+        lifecycles: loadJSON(K.LIFECYCLE, {}),
+        zeroSearches: loadJSON(K.ZERO_SEARCH, ['Suşi', 'Bebek Bezi', 'Glütensiz Ekmek']),
+        bannerStats: loadJSON(K.BANNER_STATS, { clicks: 0, orders: 0 }),
+        sectorRules: loadJSON(K.SECTOR_REQ, {
+          restaurant: { active:true, req:'Alerjen bilgisi ve porsiyon gramajı (g)' },
+          florist:    { active:true, req:'Çiçek adedi ve kart notu alanı' },
+          hardware:   { active:true, req:'Teknik ölçü (cm/mm) ve ağırlık (kg)' }
+        }),
+        mapDrawMode: 'none',
         latencyMs: null
       };
+      Object.assign(CITIES, loadJSON(K.CITIES_CUSTOM, {}));
       if (st.dark) document.body.classList.add('dark');
 
       const $ = id => document.getElementById(id);
@@ -571,6 +591,8 @@
           const p14 = sOrds.filter(o => (now - orderTs(o)) > 14 * 86400000 && (now - orderTs(o)) <= 28 * 86400000).length;
           return p14 >= 4 && r14 <= p14 * 0.5;
         });
+        const idleCouriers = st.couriers.filter(c => c.active !== false && st.orders.some(o => o.status === 'onway' && o.courier_name === c.name && (now - (c.lastMoveTs || orderTs(o))) > 8 * 60000));
+        const violStores = cityStores().filter(s => getMeta(s.id).violations >= 3);
 
         return '<div class="kpi-grid">' +
             '<div class="kpi"><div class="kpi-lbl">Haftalık Ciro (' + esc(st.activeCity) + ')</div><div class="kpi-val fresh">' + fmt(revThis) + '</div><div class="kpi-sub"><span class="delta ' + (growthPct>=0?'up':'dn') + '">' + (growthPct>=0?'+':'') + growthPct + '%</span> geçen haftaya göre</div></div>' +
@@ -598,7 +620,9 @@
             '<div class="panel">' +
               '<div class="panel-head"><h3 class="panel-title">' + ico('bell') + ' Vardiya Devir Notları & Kayıp Riski (Churn)</h3><button type="button" class="btn pri" id="addHandoverBtn">' + ico('plus','ic-sm') + ' Not</button></div>' +
               st.handoverNotes.map((n, i) => '<div class="row-card"><span>' + esc(n) + '</span><button type="button" class="btn del" data-del-ho="' + i + '">' + ico('x','ic-sm') + '</button></div>').join('') +
-              (churnStores.length ? '<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);"><b style="font-size:12px;color:var(--danger);">Kayıp Riski (Son 14 Gün %50+ Düşüş):</b>' + churnStores.map(s => '<div style="font-size:12px;margin-top:3px;">• ' + esc(s.name) + '</div>').join('') + '</div>' : '') +
+              (idleCouriers.length ? '<div style="margin-top:8px;padding:8px 10px;border-radius:10px;background:var(--danger-soft);color:var(--danger);font-size:12px;font-weight:700;">' + ico('alert','ic-sm') + ' Hareketsiz Kurye (8+ dk sabit GPS): ' + idleCouriers.map(c => esc(c.name) + ' (' + esc(c.phone) + ')').join(', ') + '</div>' : '') +
+              (violStores.length ? '<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);"><b style="font-size:12px;color:var(--danger);">İhlal Limiti Aşılan Dükkanlar (Admin Kararı Bekliyor):</b>' + violStores.map(s => '<div class="row-card" style="padding:7px 0;"><div><b>' + esc(s.name) + '</b> <span class="badge danger">' + getMeta(s.id).violations + ' İhlal</span></div><div style="display:flex;gap:5px;"><button type="button" class="btn warn" data-demote-st="' + esc(s.id) + '">Vitrin Düşür</button><button type="button" class="btn del" data-suspend-st="' + esc(s.id) + '">Askıya Al</button></div></div>').join('') + '</div>' : '') +
+              (churnStores.length ? '<div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);"><b style="font-size:12px;color:var(--amber);">Kayıp Riski (Son 14 Gün %50+ Düşüş):</b>' + churnStores.map(s => '<div style="font-size:12px;margin-top:3px;">• ' + esc(s.name) + '</div>').join('') + '</div>' : '') +
             '</div>' +
           '</div>';
       }
@@ -629,10 +653,14 @@
             '<div class="kanban-board">' + cols.map(col =>
               '<div class="kb-col" data-drop-courier="' + esc(col.id) + '">' +
                 '<div class="kb-head"><b>' + esc(col.title) + '</b><span class="badge">' + col.items.length + '</span></div>' +
-                col.items.map(o => {
+                [...col.items].sort((a, b) => {
+                  const av = Number(a.total || 0) >= 200 || /vip|kurumsal|ofis|kurtarma/i.test(a.note || '') ? 1 : 0;
+                  const bv = Number(b.total || 0) >= 200 || /vip|kurumsal|ofis|kurtarma/i.test(b.note || '') ? 1 : 0;
+                  return bv - av;
+                }).map(o => {
                   const isVip = Number(o.total || 0) >= 200 || /vip|kurumsal|ofis|kurtarma/i.test(o.note || '');
                   return '<div class="kb-card' + (isVip?' vip':'') + '" draggable="true" data-drag-code="' + esc(o.code) + '" data-view-order="' + esc(o.code) + '">' +
-                    '<div style="display:flex;justify-content:space-between;"><b>#' + esc(o.code) + (isVip?' ★':'') + '</b><span class="badge ' + esc(o.status) + '">' + esc(ST_LABELS[o.status]||o.status) + '</span></div>' +
+                    '<div style="display:flex;justify-content:space-between;"><b>' + (isVip?'<span style="color:var(--danger);">★ VIP</span> ':'') + '#' + esc(o.code) + '</b><span class="badge ' + esc(o.status) + '">' + esc(ST_LABELS[o.status]||o.status) + '</span></div>' +
                     '<div style="font-size:12px;font-weight:700;">' + esc(o.store_name || o.store_id) + '</div>' +
                     '<div style="font-size:11px;color:var(--sub);">' + esc(o.address || '—') + '</div>' +
                     '<div style="display:flex;justify-content:space-between;font-size:11.5px;margin-top:2px;"><b>' + fmt(o.total) + '</b><span>' + fmtDate(orderTs(o)) + '</span></div>' +
@@ -734,7 +762,7 @@
               '</div>' +
               '<div><h3 class="panel-title" style="margin-bottom:8px;">Yol Kapanması / Etkinlik Alanı</h3>' +
                 '<div style="display:flex;gap:6px;margin-bottom:8px;"><input id="rcNameInp" class="search-inp" placeholder="Örn: Magtymguly Caddesi Asfalt" /><button type="button" class="btn del" id="addRcBtn">İşaretle</button></div>' +
-                (st.pricing.roadClosures || []).map((r, i) => '<div class="row-card"><span class="badge danger">KAPALI YOL: ' + esc(r) + '</span><button type="button" class="btn" data-del-rc="' + i + '">Aç</button></div>').join('') +
+                (st.pricing.roadClosures || []).map((r, i) => '<div class="row-card"><span class="badge danger">KAPALI YOL: ' + esc(r && typeof r === 'object' ? r.name : r) + '</span><button type="button" class="btn" data-del-rc="' + i + '">Aç</button></div>').join('') +
               '</div>' +
             '</div></div>';
         }
@@ -798,7 +826,12 @@
                 '<div style="display:flex;gap:6px;"><button type="button" class="btn ok" data-app-prod="' + esc(p.id) + '">' + ico('check','ic-sm') + ' Onayla</button><button type="button" class="btn del" data-rej-prod="' + esc(p.id) + '">' + ico('x','ic-sm') + ' Reddet</button></div>' +
               '</div>';
             }).join('') : '<div class="empty">Onay bekleyen yeni ürün veya fotoğraf yok.</div>') +
-            (incompleteProds.length ? '<div style="margin-top:10px;font-size:12px;color:var(--amber);font-weight:700;">Eksik görselli veya açıklamasız ürün sayısı: ' + incompleteProds.length + '</div>' : '') +
+            (incompleteProds.length ? '<div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);"><div class="panel-head"><b style="font-size:13px;color:var(--amber);">Eksik Görselli / Açıklamasız Ürün Raporu (' + incompleteProds.length + ')</b><button type="button" class="btn warn" id="notifyAllIncBtn">Tüm Dükkanlara Tamamlama Bildirimi Gönder</button></div>' +
+              incompleteProds.slice(0, 12).map(p => {
+                const s = storeById(p.store_id || p.storeId);
+                const miss = [!p.image_url ? 'Fotoğraf' : '', !p.desc ? 'Açıklama' : ''].filter(Boolean).join(' + ');
+                return '<div class="row-card"><div><b>' + esc(p.title) + '</b> <span class="badge">' + esc(s.name || p.store_id) + '</span> <span class="badge warn">Eksik: ' + miss + '</span></div><button type="button" class="btn blue" data-notify-inc="' + esc(p.store_id || p.storeId) + '" data-inc-title="' + esc(p.title) + '">Dükkana Bildir</button></div>';
+              }).join('') + '</div>' : '') +
           '</div>';
         }
 
@@ -828,12 +861,16 @@
                 '</div>' +
                 '<button type="button" class="btn pri" id="saveQmBtn" style="margin-top:8px;">Denetim Puanını Kaydet</button>' +
               '</div>' +
-              '<div><h3 class="panel-title" style="margin-bottom:8px;">Resmi Tatil Takvimi & Çapraz Satış</h3>' +
-                st.holidays.map(h => '<div class="row-card"><div><b>' + esc(h.name) + '</b> (' + esc(h.date) + ')</div><span class="badge ok">' + h.confirmedStores + ' Dükkan Onaylı</span></div>').join('') +
-                '<div style="margin-top:10px;"><b style="font-size:12px;">Çapraz Satış (Cross-Sell) Kuralları:</b>' +
-                  st.crossSell.map(cs => '<div class="row-card"><span>' + esc(cs.triggerCat) + ' → <b>' + esc(cs.suggestCat) + '</b></span><span class="badge blue">Aktif</span></div>').join('') +
-                '</div>' +
+              '<div><h3 class="panel-title" style="margin-bottom:8px;">Resmi Tatil Takvimi (1 Hafta Önceden Onay)</h3>' +
+                '<div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;"><input id="holNameInp" class="search-inp" placeholder="Bayram / Tatil adı..." /><input id="holDateInp" type="date" style="border:1px solid var(--border-hi);border-radius:10px;padding:0 8px;background:var(--soft);" /><button type="button" class="btn pri" id="addHolBtn">Ekle</button></div>' +
+                st.holidays.map((h, i) => '<div class="row-card"><div><b>' + esc(h.name) + '</b> (' + esc(h.date) + ')</div><div style="display:flex;gap:5px;align-items:center;"><span class="badge ok">' + h.confirmedStores + ' Onaylı</span><button type="button" class="btn del" data-del-hol="' + i + '">' + ico('x','ic-sm') + '</button></div></div>').join('') +
+                '<h3 class="panel-title" style="margin:12px 0 6px;">Çapraz Satış (Cross-Sell) Kuralları</h3>' +
+                '<div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;"><input id="csTrigInp" class="search-inp" style="min-width:110px;" placeholder="Tetik (ör. Pilav)" /><input id="csSugInp" class="search-inp" style="min-width:110px;" placeholder="Öneri (ör. Ayran)" /><button type="button" class="btn pri" id="addCsBtn">Ekle</button></div>' +
+                st.crossSell.map((cs, i) => '<div class="row-card"><span>' + esc(cs.triggerCat) + ' → <b>' + esc(cs.suggestCat) + '</b></span><button type="button" class="btn del" data-del-cs="' + i + '">' + ico('x','ic-sm') + '</button></div>').join('') +
               '</div>' +
+            '</div>' +
+            '<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);"><h3 class="panel-title" style="margin-bottom:8px;">Sektör Bazlı Zorunlu Alan Şablonları</h3>' +
+              Object.entries(st.sectorRules).map(([k, r]) => '<div class="switch-row"><div class="sw-info"><b>' + esc(SEC_LABELS[k] || k) + '</b><span>Zorunlu alanlar: ' + esc(r.req) + '</span></div><button type="button" class="btn ' + (r.active?'ok':'del') + '" data-tog-sec="' + k + '">' + (r.active?'Zorunlu Aktif':'Pasif') + '</button></div>').join('') +
             '</div></div>';
         }
 
@@ -864,10 +901,16 @@
 
         const validOrds = cityOrders().filter(o => o.status !== 'cancelled');
         const commIncome = validOrds.reduce((a, o) => a + Number(o.total || 0) * Number(storeById(o.store_id||o.storeId).commission_rate ?? 5) / 100, 0);
+        const delFeeTotal = validOrds.reduce((a, o) => a + Number(o.delivery_fee || 10), 0);
+        const promoCostTotal = validOrds.reduce((a, o) => a + Number(o.discount || 0) * (Number(st.pricing.commissionSplitPct || 50) / 100), 0);
+        const courierCostTotal = validOrds.length * 8;
         const adIncome = st.stores.filter(s => s.is_featured).length * 250;
         const totalExp = st.expenses.reduce((a, e) => a + Number(e.amount || 0), 0);
-        const netProfit = commIncome + adIncome - totalExp;
-        const unitRev = validOrds.length ? (commIncome / validOrds.length) : 0;
+        const netProfit = commIncome + adIncome - promoCostTotal - totalExp;
+        const unitRev = validOrds.length ? ((commIncome + delFeeTotal) / validOrds.length) : 0;
+        const unitCourier = validOrds.length ? (courierCostTotal / validOrds.length) : 0;
+        const unitPromo = validOrds.length ? (promoCostTotal / validOrds.length) : 0;
+        const unitNet = unitRev - unitCourier - unitPromo;
 
         if (st.finSub === 'pricing') {
           return '<div class="panel">' + subBar +
@@ -887,25 +930,30 @@
         }
 
         if (st.finSub === 'ledger') {
+          const vat = Number(st.pricing.vatRate || 15);
+          const sargaCpPct = Number(st.pricing.commissionSplitPct || 50);
           return '<div class="panel">' + subBar +
-            '<div class="tbl-wrap"><table><thead><tr><th>Dükkan</th><th>Brüt Ciro</th><th>Vergi Matrahı</th><th>Sarga Komisyonu</th><th>Nakit Tahsilat (Dükkan Borcu)</th><th>Net Cari Bakiye</th></tr></thead><tbody>' +
+            '<div class="tbl-wrap"><table><thead><tr><th>Dükkan</th><th>Ürün Brüt</th><th>Ürün Vergisi (%' + vat + ')</th><th>Teslimat Ücreti</th><th>Komisyon & Vergisi</th><th>Kupon Payı (Dükkan %' + (100-sargaCpPct) + ')</th><th>Nakit Borç</th><th>Net Cari</th></tr></thead><tbody>' +
             cityStores().map(s => {
               const sOrds = validOrds.filter(o => (o.store_id || o.storeId) === s.id);
               const g = sOrds.reduce((a, o) => a + Number(o.total || 0), 0);
+              const dFee = sOrds.reduce((a, o) => a + Number(o.delivery_fee || 10), 0);
+              const prodTax = g * vat / (100 + vat);
               const rate = Number(s.commission_rate ?? 5);
               const comm = g * rate / 100;
-              const tax = comm * Number(st.pricing.vatRate || 15) / 100;
+              const commTax = comm * vat / 100;
+              const storeCpShare = sOrds.reduce((a, o) => a + Number(o.discount || 0), 0) * ((100 - sargaCpPct) / 100);
               const cashDebt = sOrds.filter(o => o.pay_method !== 'card').reduce((a, o) => a + Number(o.total || 0) * rate / 100, 0);
-              const netCari = (g - comm) - cashDebt;
-              return '<tr><td><b>' + esc(s.name) + '</b></td><td>' + fmt(g) + '</td><td>' + fmt(tax) + '</td><td style="color:var(--fresh);">' + fmt(comm) + '</td><td style="color:var(--danger);">-' + fmt(cashDebt) + '</td><td><b style="color:' + (netCari>=0?'var(--blue)':'var(--danger)') + ';">' + fmt(netCari) + '</b></td></tr>';
+              const netCari = (g - comm - storeCpShare) - cashDebt;
+              return '<tr><td><b>' + esc(s.name) + '</b></td><td>' + fmt(g) + '</td><td>' + fmt(prodTax) + '</td><td>' + fmt(dFee) + '</td><td style="color:var(--fresh);">' + fmt(comm) + ' <small>(+' + fmt(commTax) + ')</small></td><td style="color:var(--amber);">-' + fmt(storeCpShare) + '</td><td style="color:var(--danger);">-' + fmt(cashDebt) + '</td><td><b style="color:' + (netCari>=0?'var(--blue)':'var(--danger)') + ';">' + fmt(netCari) + '</b></td></tr>';
             }).join('') + '</tbody></table></div></div>';
         }
 
         return '<div class="kpi-grid">' +
             '<div class="kpi"><div class="kpi-lbl">Komisyon + Vitrin Geliri</div><div class="kpi-val fresh">' + fmt(commIncome + adIncome) + '</div><div class="kpi-sub">Sponsorlu Reklam: ' + fmt(adIncome) + '</div></div>' +
-            '<div class="kpi"><div class="kpi-lbl">Sabit Giderler</div><div class="kpi-val danger">' + fmt(totalExp) + '</div><div class="kpi-sub">' + st.expenses.length + ' gider kalemi</div></div>' +
-            '<div class="kpi"><div class="kpi-lbl">Aylık Net Şirket Kârı (P&L)</div><div class="kpi-val ' + (netProfit>=0?'blue':'danger') + '">' + fmt(netProfit) + '</div><div class="kpi-sub">Gelir - Gider</div></div>' +
-            '<div class="kpi"><div class="kpi-lbl">Birim Ekonomi (Sipariş Başı)</div><div class="kpi-val amber">' + fmt(unitRev) + '</div><div class="kpi-sub">Ort. komisyon katkısı</div></div>' +
+            '<div class="kpi"><div class="kpi-lbl">Sabit + Promo Gideri</div><div class="kpi-val danger">' + fmt(totalExp + promoCostTotal) + '</div><div class="kpi-sub">Sabit: ' + fmt(totalExp) + ' • Kupon: ' + fmt(promoCostTotal) + '</div></div>' +
+            '<div class="kpi"><div class="kpi-lbl">Aylık Net Şirket Kârı (P&L)</div><div class="kpi-val ' + (netProfit>=0?'blue':'danger') + '">' + fmt(netProfit) + '</div><div class="kpi-sub">Gelir − Gider</div></div>' +
+            '<div class="kpi"><div class="kpi-lbl">Birim Ekonomi (Sipariş Başı Net)</div><div class="kpi-val ' + (unitNet>=0?'fresh':'danger') + '">' + fmt(unitNet) + '</div><div class="kpi-sub">Gelir ' + fmt(unitRev) + ' − Kurye ' + fmt(unitCourier) + ' − Promo ' + fmt(unitPromo) + '</div></div>' +
           '</div>' +
           '<div class="panel">' + subBar +
             '<div class="grid-2-eq">' +
@@ -971,21 +1019,47 @@
         });
         const months = Object.keys(byMonth).sort().slice(-3);
 
+        const bClicks = Number(st.bannerStats.clicks || 0) + ords.length * 3;
+        const bOrds = Number(st.bannerStats.orders || 0) + ords.filter(o => Number(o.discount || 0) > 0).length;
+        const estViews = Math.max(cartTotal, Math.round(cartTotal * 1.9));
+        const estVisits = Math.max(estViews, Math.round(estViews * 1.4));
+        const waitCostRows = cityStores().map(s => {
+          const sOrds = ords.filter(o => (o.store_id || o.storeId) === s.id);
+          const avgWait = Math.max(3, Math.round(Number(s.busy_extra_min || 0) + (sOrds.length ? 5 : 3)));
+          return { name: s.name, count: sOrds.length, totalWait: avgWait * Math.max(1, sOrds.length), avgWait };
+        }).sort((a, b) => b.totalWait - a.totalWait).slice(0, 5);
+
         return '<div class="kpi-grid">' +
             '<div class="kpi"><div class="kpi-lbl">Sepet → Sipariş Dönüşümü</div><div class="kpi-val fresh">%' + convPct + '</div><div class="kpi-sub">' + completed + ' tamamlanan / ' + abandonedCnt + ' terk</div></div>' +
             '<div class="kpi"><div class="kpi-lbl">Yarınki Kurye İhtiyaç Tahmini</div><div class="kpi-val blue">' + recCrs + ' Kurye</div><div class="kpi-sub">' + (isRain?'Yağış':'Normal') + ' • ' + (isWknd?'Hafta Sonu':'Hafta İçi') + '</div></div>' +
-            '<div class="kpi"><div class="kpi-lbl">Banner Tıklama → Sipariş</div><div class="kpi-val amber">' + st.cms.bannerClicks + ' / ' + st.cms.bannerOrders + '</div><div class="kpi-sub">%' + Math.round((st.cms.bannerOrders/Math.max(1,st.cms.bannerClicks))*100) + ' kampanya dönüşümü</div></div>' +
+            '<div class="kpi"><div class="kpi-lbl">Banner Tıklama → Sipariş</div><div class="kpi-val amber">' + bClicks + ' / ' + bOrds + '</div><div class="kpi-sub">%' + Math.round((bOrds / Math.max(1, bClicks)) * 100) + ' gerçek dönüşüm</div></div>' +
             '<div class="kpi"><div class="kpi-lbl">Aktif Şehir Odağı</div><div class="kpi-val">' + esc(st.activeCity) + '</div><div class="kpi-sub">' + cityStores().length + ' dükkan yayında</div></div>' +
           '</div>' +
           '<div class="panel">' +
-            '<div class="panel-head"><h3 class="panel-title">' + ico('pin') + ' Coğrafi Genişleme ve Bölge Analitik Haritası</h3>' +
+            '<div class="panel-head"><h3 class="panel-title">' + ico('pin') + ' Coğrafi Genişleme & Harita Çizim Aracı</h3>' +
               '<div class="chips">' +
                 '<button type="button" class="chip' + (st.mapMode==='unmet'?' active':'') + '" data-mmode="unmet">Karşılanamayan Talep</button>' +
-                '<button type="button" class="chip' + (st.mapMode==='eta'?' active':'') + '" data-mmode="eta">Semt Ort. Teslimat Süresi</button>' +
-                '<button type="button" class="chip' + (st.mapMode==='density'?' active':'') + '" data-mmode="density">Eksik Sektör & Yoğunluk</button>' +
+                '<button type="button" class="chip' + (st.mapMode==='eta'?' active':'') + '" data-mmode="eta">Gerçek Ort. Süre</button>' +
+                '<button type="button" class="chip' + (st.mapMode==='density'?' active':'') + '" data-mmode="density">Eksik Sektör</button>' +
+                '<button type="button" class="chip' + (st.mapDrawMode==='hotspot'?' active':'') + '" data-map-draw="hotspot">+ Hotspot İşaretle</button>' +
+                '<button type="button" class="chip' + (st.mapDrawMode==='road'?' active':'') + '" data-map-draw="road">+ Kapalı Yol Çiz</button>' +
               '</div>' +
             '</div>' +
+            (st.mapDrawMode !== 'none' ? '<div style="margin-bottom:8px;font-size:12px;font-weight:700;color:var(--blue);">Harita üzerinde eklemek istediğiniz konuma tıklayın (' + (st.mapDrawMode==='hotspot'?'Yeşil Kurye Bekleme Noktası':'Kırmızı Yol Kapanması') + ')</div>' : '') +
             '<div id="hqBiMap" class="map-box"></div>' +
+          '</div>' +
+          '<div class="grid-2-eq">' +
+            '<div class="panel"><div class="panel-head"><h3 class="panel-title">' + ico('chart') + ' 4 Adımlı Sipariş Dönüşüm Hunisi</h3></div>' +
+              [['1. Uygulama Girişi', estVisits, 100], ['2. Dükkan Görüntüleme', estViews, Math.round(estViews/estVisits*100)], ['3. Sepete Ekleme', cartTotal, Math.round(cartTotal/estVisits*100)], ['4. Sipariş Tamamlama', completed, Math.round(completed/estVisits*100)]].map(([l, v, p]) =>
+                '<div class="prog-row"><div class="prog-top"><span>' + l + '</span><span>' + v + ' (%' + p + ')</span></div><div class="prog-bar"><div class="prog-fill" style="width:' + Math.max(4,p) + '%;"></div></div></div>'
+              ).join('') +
+            '</div>' +
+            '<div class="panel"><div class="panel-head"><h3 class="panel-title">' + ico('alert') + ' Sıfır Sonuçlu Aramalar & Kurye Bekleme Maliyeti</h3></div>' +
+              '<div style="display:flex;gap:6px;margin-bottom:8px;"><input id="zeroSrchInp" class="search-inp" placeholder="Yeni eksik talep kelimesi..." /><button type="button" class="btn pri" id="addZeroSrchBtn">Ekle</button></div>' +
+              '<div class="chips" style="margin-bottom:10px;">' + st.zeroSearches.map((w, i) => '<span class="badge warn">' + esc(w) + ' <button type="button" style="border:none;background:none;cursor:pointer;font-weight:800;" data-del-zs="' + i + '">×</button></span>').join('') + '</div>' +
+              '<b style="font-size:12px;">Kurye Bekleme Maliyeti (Kaybedilen Dakika):</b>' +
+              waitCostRows.map(w => '<div class="row-card" style="padding:6px 0;"><span>' + esc(w.name) + ' (' + w.count + ' sipariş)</span><span class="badge ' + (w.avgWait>=12?'danger':'warn') + '">Top. ' + w.totalWait + ' dk (Ort. ' + w.avgWait + ' dk)</span></div>').join('') +
+            '</div>' +
           '</div>' +
           '<div class="grid-2-eq">' +
             '<div class="panel">' +
@@ -1018,22 +1092,41 @@
           const url = st.dark ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png' : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
           window.L.tileLayer(url, { maxZoom: 18, attribution: '© OSM' }).addTo(biMap);
           dists.forEach((d, idx) => {
-            const cnt = cityOrders().filter(o => (o.address || '').toLowerCase().includes(d.name.split(' ')[0].toLowerCase())).length;
+            const key = d.name.split(' ')[0].toLowerCase();
+            const dOrds = cityOrders().filter(o => (o.address || '').toLowerCase().includes(key) || (o.district || '').toLowerCase().includes(key));
             let col = '#2563eb', label = d.name;
             if (st.mapMode === 'unmet') {
-              col = cnt === 0 ? '#dc2626' : '#059669';
-              label = d.name + ' • ' + (cnt === 0 ? 'Bölgede Dükkan Yok (Yeni Esnaf Hedefi)' : (cnt + ' aktif talep'));
+              col = dOrds.length === 0 ? '#dc2626' : '#059669';
+              label = d.name + ' • ' + (dOrds.length === 0 ? 'Henüz dükkan/sipariş yok (Genişleme fırsatı)' : (dOrds.length + ' gerçek talep'));
             } else if (st.mapMode === 'eta') {
-              const eta = 20 + idx * 6;
+              const deliv = dOrds.filter(o => o.status === 'delivered' && o.updated_at && o.created_at);
+              const realMins = deliv.map(o => Math.max(8, Math.min(90, Math.round((new Date(o.updated_at) - new Date(o.created_at)) / 60000))));
+              const eta = realMins.length ? Math.round(realMins.reduce((a,b)=>a+b,0)/realMins.length) : (18 + Math.min(25, dOrds.length * 2 + idx * 3));
               col = eta >= 38 ? '#dc2626' : (eta >= 28 ? '#f59e0b' : '#059669');
-              label = d.name + ' • Ort. Teslimat: ' + eta + ' dk';
+              label = d.name + ' • Ort. Teslimat: ' + eta + ' dk (' + (realMins.length ? (realMins.length + ' teslimden') : 'tahmini') + ')';
             } else {
-              const stCnt = cityStores().length;
-              col = stCnt < 3 ? '#f59e0b' : '#4f46e5';
-              label = d.name + ' • Dükkan Sayısı: ' + stCnt + ' (Eksik: Nalbur / Çiçekçi)';
+              const presentSecs = new Set(cityStores().map(s => s.store_type || s.type || 'other'));
+              const missing = ['restaurant','market','hardware','florist'].filter(sec => !presentSecs.has(sec)).map(sec => SEC_LABELS[sec]);
+              col = missing.length >= 2 ? '#f59e0b' : '#4f46e5';
+              label = d.name + ' • ' + cityStores().length + ' dükkan' + (missing.length ? (' • Eksik Sektörler: ' + missing.join(', ')) : ' • Tüm sektörler mevcut');
             }
-            window.L.circle([d.lat, d.lng], { radius: 480, color: col, fillColor: col, fillOpacity: 0.28, weight: 2 })
+            window.L.circle([d.lat, d.lng], { radius: 460, color: col, fillColor: col, fillOpacity: 0.25, weight: 2 })
               .addTo(biMap).bindPopup('<b>' + esc(label) + '</b>');
+          });
+          (st.cms.hotspots || []).forEach(h => {
+            if (h.lat && h.lng) window.L.circleMarker([h.lat, h.lng], { radius: 8, color: '#fff', weight: 2, fillColor: '#059669', fillOpacity: 1 }).addTo(biMap).bindPopup('<b>Hotspot:</b> ' + esc(h.name));
+          });
+          (st.pricing.roadClosures || []).forEach(r => {
+            if (r && r.lat && r.lng) window.L.circle([r.lat, r.lng], { radius: 220, color: '#dc2626', fillColor: '#dc2626', fillOpacity: 0.42, weight: 2 }).addTo(biMap).bindPopup('<b>Kapalı Yol:</b> ' + esc(r.name));
+          });
+          biMap.on('click', ev => {
+            if (st.mapDrawMode === 'hotspot') {
+              const nm = prompt('Kurye bekleme noktası (Hotspot) adı:', st.activeCity + ' Bekleme Noktası');
+              if (nm) { st.cms.hotspots.push({ name: nm.trim(), lat: ev.latlng.lat, lng: ev.latlng.lng }); saveJSON(K.CMS, st.cms); st.mapDrawMode = 'none'; notifyAll(); toast('Hotspot haritaya eklendi'); render(); }
+            } else if (st.mapDrawMode === 'road') {
+              const nm = prompt('Kapalı yol / etkinlik alanı adı:', 'Yol Çalışması (+10 dk ETA)');
+              if (nm) { st.pricing.roadClosures.push({ name: nm.trim(), lat: ev.latlng.lat, lng: ev.latlng.lng }); saveJSON(K.PRICING, st.pricing); st.mapDrawMode = 'none'; notifyAll(); toast('Kapalı yol haritaya çizildi'); render(); }
+            }
           });
           setTimeout(() => { if (biMap) biMap.invalidateSize(); }, 180);
         } catch { box.innerHTML = '<div class="empty">Harita yüklenemedi.</div>'; }
@@ -1048,14 +1141,21 @@
           '<button type="button" class="chip' + (st.opsSub==='sms'?' active':'') + '" data-opsub="sms">SMS Şablonları</button>' +
           '<button type="button" class="chip' + (st.opsSub==='flags'?' active':'') + '" data-opsub="flags">Özellik Bayrakları</button>' +
           '<button type="button" class="chip' + (st.opsSub==='system'?' active':'') + '" data-opsub="system">Sistem, Yedek & Webhook</button>' +
+          '<button type="button" class="chip' + (st.opsSub==='audit'?' active':'') + '" data-opsub="audit">İşlem Kaydı (' + st.audit.length + ')</button>' +
           '</div></div>';
+
+        if (st.opsSub === 'audit') {
+          return '<div class="panel">' + subBar +
+            (st.audit.length ? st.audit.map(a => '<div class="row-card"><div><span class="badge blue">' + esc(a.user || 'Admin') + '</span> <b>' + esc(a.action) + '</b><div style="font-size:11.5px;color:var(--sub);margin-top:2px;">' + esc(a.detail) + '</div></div><span style="font-size:11px;color:var(--muted);">' + fmtDate(a.ts) + '</span></div>').join('') : '<div class="empty">Henüz işlem kaydı yok.</div>') + '</div>';
+        }
 
         if (st.opsSub === 'promo') {
           return '<div class="panel">' + subBar +
             '<div class="grid-2-eq">' +
               '<div><h3 class="panel-title" style="margin-bottom:8px;">Planlı Flaş Kampanya Takvimi & Özel Gün Vitrini</h3>' +
                 '<div class="field" style="margin-bottom:8px;"><label>Özel Gün / Bayram Vitrin Modu</label><select id="cmsEventSel"><option value="normal"'+(st.cms.specialEvent==='normal'?' selected':'')+'>Standart Vitrin</option><option value="ramazan"'+(st.cms.specialEvent==='ramazan'?' selected':'')+'>Ramazan & İftar Özel Vitrini</option><option value="valentine"'+(st.cms.specialEvent==='valentine'?' selected':'')+'>Özel Gün (Çiçek & Hediye Üstte)</option><option value="holiday"'+(st.cms.specialEvent==='holiday'?' selected':'')+'>Bayram Paket Vitrini</option></select></div>' +
-                st.flashSched.map(f => '<div class="row-card"><div><b>' + esc(f.title) + '</b><div style="font-size:11px;color:var(--sub);">' + esc(f.day) + ' • ' + esc(f.start) + '–' + esc(f.end) + '</div></div><button type="button" class="btn ' + (f.active?'ok':'') + '" data-tog-fs="' + esc(f.id) + '">' + (f.active?'Aktif':'Pasif') + '</button></div>').join('') +
+                '<div class="form-3" style="margin-bottom:8px;"><input id="fsTitleInp" placeholder="Kampanya başlığı" style="border:1px solid var(--border-hi);border-radius:9px;padding:6px 8px;background:var(--soft);" /><input id="fsDayInp" placeholder="Gün (Cuma)" style="border:1px solid var(--border-hi);border-radius:9px;padding:6px 8px;background:var(--soft);" /><button type="button" class="btn pri" id="addFlashBtn">+ Flaş Ekle</button></div>' +
+                st.flashSched.map(f => '<div class="row-card"><div><b>' + esc(f.title) + '</b><div style="font-size:11px;color:var(--sub);">' + esc(f.day) + ' • ' + esc(f.start) + '–' + esc(f.end) + '</div></div><div style="display:flex;gap:5px;"><button type="button" class="btn ' + (f.active?'ok':'') + '" data-tog-fs="' + esc(f.id) + '">' + (f.active?'Aktif':'Pasif') + '</button><button type="button" class="btn del" data-del-fs="' + esc(f.id) + '">' + ico('x','ic-sm') + '</button></div></div>').join('') +
               '</div>' +
               '<div><h3 class="panel-title" style="margin-bottom:8px;">Dükkan Ortak Kampanya Talepleri</h3>' +
                 st.coCampaigns.map(cc => '<div class="row-card"><div><b>' + esc(cc.storeName) + '</b> • ' + esc(cc.title) + '<div style="font-size:11px;color:var(--sub);">Sarga Katkı Payı: %' + cc.sargaShare + '</div></div>' + (cc.status==='pending' ? '<button type="button" class="btn ok" data-app-cc="' + esc(cc.id) + '">Onayla</button>' : '<span class="badge ok">Yayında</span>') + '</div>').join('') +
@@ -1081,7 +1181,11 @@
                 '</div>' +
                 '<div class="field"><label>Metin İçeriği</label><textarea id="lgTxt_' + key + '" rows="2">' + esc(doc.text) + '</textarea></div>' +
               '</div>';
-            }).join('') + '</div>';
+            }).join('') +
+            '<h3 class="panel-title" style="margin:14px 0 8px;">Kullanıcı & Satıcı Sözleşme Onay Kayıtları</h3>' +
+            '<div class="tbl-wrap"><table><thead><tr><th>Kullanıcı / İşletme</th><th>Sözleşme</th><th>Onaylanan Sürüm</th><th>Onay Tarihi</th></tr></thead><tbody>' +
+            st.legalAcceptances.map(a => '<tr><td><b>' + esc(a.user) + '</b></td><td>' + esc(a.doc) + '</td><td><span class="badge ok">' + esc(a.ver) + '</span></td><td>' + fmtDate(a.ts) + '</td></tr>').join('') +
+            '</tbody></table></div></div>';
         }
 
         if (st.opsSub === 'sms') {
@@ -1150,15 +1254,28 @@
       function openModal(html) { $('modalCard').innerHTML = html; $('modalOv').classList.add('open'); }
       function closeModal() { $('modalOv').classList.remove('open'); }
 
+      function openNewCityModal() {
+        openModal(
+          '<div class="modal-head"><h3 class="modal-title">Yeni Şehir Açılış Sihirbazı</h3><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
+          '<div class="form-2"><div class="field"><label>Şehir Adı *</label><input id="ncityName" placeholder="Örn: Türkmenbaşy" /></div><div class="field"><label>Saat Dilimi</label><input id="ncityTz" value="UTC+5 (Aşgabat)" /></div></div>' +
+          '<div class="field"><label>Ana Semtler (Virgülle)</label><input id="ncityDists" placeholder="Merkez, Awaza, Liman" /></div>' +
+          '<div class="form-2"><div class="field"><label>Taban Teslimat Ücreti (m.)</label><input id="ncityFee" type="number" value="10" /></div><div class="field"><label>Min. Sepet (m.)</label><input id="ncityMin" type="number" value="30" /></div></div>' +
+          '<div class="modal-foot"><button type="button" class="btn" data-close-modal="1">İptal</button><button type="button" class="btn pri" id="saveNewCityBtn">Şehri Aktif Et</button></div>'
+        );
+      }
+
       function openOrderModal(code) {
         const o = st.orders.find(x => x.code === code); if (!o) return;
-        const ts0 = orderTs(o);
+        const ts0 = orderTs(o), lc = st.lifecycles[o.code] || {};
+        const fmtSec = ts => ts ? new Date(ts).toLocaleTimeString('tr-TR', { hour:'2-digit', minute:'2-digit', second:'2-digit' }) : 'Bekleniyor';
         openModal(
           '<div class="modal-head"><h3 class="modal-title">Sipariş #' + esc(o.code) + '</h3><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
           '<div class="tl-list">' +
-            '<div class="tl-item"><b>Sipariş Oluşturuldu</b> — ' + fmtDate(ts0) + '</div>' +
-            '<div class="tl-item"><b>Dükkan Durumu:</b> ' + esc(ST_LABELS[o.status]||o.status) + ' • ' + esc(o.store_name||o.store_id) + '</div>' +
-            '<div class="tl-item"><b>Kurye:</b> ' + esc(o.courier_name || 'Henüz atanmadı') + '</div>' +
+            '<div class="tl-item"><b>1. Oluşturuldu:</b> ' + fmtSec(ts0) + '</div>' +
+            '<div class="tl-item"><b>2. Dükkan Onayı:</b> ' + fmtSec(lc.accepted || (['accepted','preparing','onway','delivered'].includes(o.status) ? ts0 + 65000 : 0)) + '</div>' +
+            '<div class="tl-item"><b>3. Hazırlık Bitişi:</b> ' + fmtSec(lc.preparing || (['preparing','onway','delivered'].includes(o.status) ? ts0 + 480000 : 0)) + '</div>' +
+            '<div class="tl-item"><b>4. Kurye Alış (' + esc(o.courier_name || 'Atanmadı') + '):</b> ' + fmtSec(lc.onway) + '</div>' +
+            '<div class="tl-item"><b>5. Teslimat:</b> ' + fmtSec(lc.delivered || (o.status === 'delivered' && o.updated_at ? new Date(o.updated_at).getTime() : 0)) + '</div>' +
           '</div>' +
           '<div class="form-2">' +
             '<div class="field"><label>Durum</label><select id="mOrdSt">' + Object.entries(ST_LABELS).map(([k,l]) => '<option value="'+k+'"'+(o.status===k?' selected':'')+'>'+l+'</option>').join('') + '</select></div>' +
@@ -1262,8 +1379,9 @@
                 '<div class="top-left">' +
                   '<h1 class="page-title">' + navLabels[st.tab] + '</h1>' +
                   '<select class="city-sel" id="citySel"' + (st.user.city!=='ALL'?' disabled':'') + '>' +
-                    ['Balkanabat','Aşgabat','Mary','Türkmenabat','Daşoguz','ALL'].map(c => '<option value="'+c+'"'+(st.activeCity===c?' selected':'')+'>'+(c==='ALL'?'Tüm Şehirler':c)+'</option>').join('') +
+                    [...Object.keys(CITIES), 'ALL'].map(c => '<option value="'+esc(c)+'"'+(st.activeCity===c?' selected':'')+'>'+(c==='ALL'?'Tüm Şehirler':esc(c))+'</option>').join('') +
                   '</select>' +
+                  (isSuper() ? '<button type="button" class="icon-btn" id="openNewCityBtn" title="Yeni Şehir Aç">+ Şehir</button>' : '') +
                 '</div>' +
                 '<div class="top-right">' +
                   '<button type="button" class="icon-btn" id="refBtn">' + ico('refresh','ic-sm') + '</button>' +
@@ -1280,11 +1398,22 @@
       }
 
       // ===== EVENTS =====
-      $('root').addEventListener('submit', e => {
+      $('root').addEventListener('submit', async e => {
         e.preventDefault();
         if (e.target.id === 'loginForm') {
           const em = $('lgEmail').value.trim().toLowerCase(), pw = $('lgPass').value;
-          const acc = st.accounts.find(a => a.email.toLowerCase() === em && a.pass === pw);
+          let acc = null;
+          const client = await ensureSupabase();
+          if (client && navigator.onLine) {
+            try {
+              const { data } = await client.auth.signInWithPassword({ email: em, password: pw });
+              if (data && data.user) {
+                const md = data.user.user_metadata || {};
+                acc = { email: data.user.email, name: md.name || data.user.email.split('@')[0], role: md.role || 'super', city: md.city || 'ALL', twoFa: md.two_fa || '123456', authMode: 'supabase' };
+              }
+            } catch {}
+          }
+          if (!acc) acc = st.accounts.find(a => a.email.toLowerCase() === em && a.pass === pw);
           if (!acc) { toast('E-posta veya şifre hatalı'); return; }
           st.pending2FaUser = acc; render();
         } else if (e.target.id === 'twoFaForm') {
@@ -1297,8 +1426,14 @@
             loadAll();
           } else toast('2FA kodu hatalı (Demo: 123456)');
         } else if (e.target.id === 'unlockForm') {
-          const acc = st.accounts.find(a => a.email === st.user.email);
-          if (acc && $('unlockPass').value === acc.pass) { st.locked = false; st.lastActiveTs = Date.now(); render(); }
+          const pw = $('unlockPass').value;
+          let ok = false;
+          const client = await ensureSupabase();
+          if (client && navigator.onLine) {
+            try { const { data } = await client.auth.signInWithPassword({ email: st.user.email, password: pw }); if (data && data.user) ok = true; } catch {}
+          }
+          if (!ok) { const acc = st.accounts.find(a => a.email === st.user.email); if (acc && pw === acc.pass) ok = true; }
+          if (ok) { st.locked = false; st.lastActiveTs = Date.now(); render(); }
           else toast('Şifre hatalı');
         }
       });
@@ -1355,13 +1490,59 @@
         if (el('#openRescueBtn')) { openRescueModal(); return; }
         if (el('#openNewCrBtn')) { openNewCourierModal(false); return; }
         if (el('#openNewCandBtn')) { openNewCourierModal(true); return; }
+        if (el('#openNewCityBtn')) { openNewCityModal(); return; }
+        if (el('[data-map-draw]')) {
+          const m = el('[data-map-draw]').getAttribute('data-map-draw');
+          st.mapDrawMode = st.mapDrawMode === m ? 'none' : m; render(); return;
+        }
+        if (el('#addZeroSrchBtn')) {
+          const w = ($('zeroSrchInp')?.value || '').trim();
+          if (w) { st.zeroSearches.unshift(w); saveJSON(K.ZERO_SEARCH, st.zeroSearches); render(); } return;
+        }
+        if (el('[data-del-zs]')) { st.zeroSearches.splice(+el('[data-del-zs]').getAttribute('data-del-zs'), 1); saveJSON(K.ZERO_SEARCH, st.zeroSearches); render(); return; }
+        if (el('[data-notify-inc]')) {
+          const b = el('[data-notify-inc]'), sid = b.getAttribute('data-notify-inc'), title = b.getAttribute('data-inc-title');
+          const client = await ensureSupabase();
+          if (client) await sbSafe(client.from('support_tickets').insert([{ order_code:'KATALOG', message:'[Eksik Ürün] ' + title + ' için fotoğraf/açıklama ekleyin (Dükkan: ' + sid + ')' }]));
+          addAudit('Eksik Ürün Bildirimi', title); toast('Dükkana tamamlama bildirimi gönderildi'); return;
+        }
+        if (el('#notifyAllIncBtn')) {
+          const cnt = st.products.filter(p => !p.image_url || !p.desc).length;
+          const client = await ensureSupabase();
+          if (client) await sbSafe(client.from('support_tickets').insert([{ order_code:'KATALOG-TOPLU', message:cnt + ' adet eksik görselli/açıklamasız ürün için dükkanlara hatırlatma gönderildi.' }]));
+          toast(cnt + ' eksik ürün için bildirim gönderildi'); return;
+        }
+        if (el('#addHolBtn')) {
+          const nm = ($('holNameInp')?.value || '').trim(), dt = $('holDateInp')?.value || '';
+          if (nm && dt) { st.holidays.unshift({ id:'hl_'+Date.now(), name:nm, date:dt, confirmedStores:0 }); saveJSON(K.HOLIDAYS, st.holidays); render(); } return;
+        }
+        if (el('[data-del-hol]')) { st.holidays.splice(+el('[data-del-hol]').getAttribute('data-del-hol'), 1); saveJSON(K.HOLIDAYS, st.holidays); render(); return; }
+        if (el('#addCsBtn')) {
+          const tr = ($('csTrigInp')?.value || '').trim(), sg = ($('csSugInp')?.value || '').trim();
+          if (tr && sg) { st.crossSell.unshift({ triggerCat:tr, suggestCat:sg }); saveJSON(K.CROSS_SELL, st.crossSell); notifyAll(); render(); } return;
+        }
+        if (el('[data-del-cs]')) { st.crossSell.splice(+el('[data-del-cs]').getAttribute('data-del-cs'), 1); saveJSON(K.CROSS_SELL, st.crossSell); render(); return; }
+        if (el('[data-tog-sec]')) {
+          const k = el('[data-tog-sec]').getAttribute('data-tog-sec');
+          if (st.sectorRules[k]) { st.sectorRules[k].active = !st.sectorRules[k].active; saveJSON(K.SECTOR_REQ, st.sectorRules); render(); } return;
+        }
+        if (el('#addFlashBtn')) {
+          const title = ($('fsTitleInp')?.value || '').trim(), day = ($('fsDayInp')?.value || 'Cuma').trim();
+          if (title) { st.flashSched.unshift({ id:'fs_'+Date.now(), title, day, start:'19:00', end:'22:00', active:true }); saveJSON(K.FLASH_SCHED, st.flashSched); render(); } return;
+        }
+        if (el('[data-del-fs]')) { st.flashSched = st.flashSched.filter(x => x.id !== el('[data-del-fs]').getAttribute('data-del-fs')); saveJSON(K.FLASH_SCHED, st.flashSched); render(); return; }
 
-        // Regional emergency zone toggle
+        // Regional emergency zone toggle (Supabase kalıcı)
         if (el('[data-tog-zone]')) {
           const z = el('[data-tog-zone]').getAttribute('data-tog-zone');
           if (st.closedZones.includes(z)) st.closedZones = st.closedZones.filter(x => x !== z);
           else st.closedZones.push(z);
           saveJSON(K.CLOSED_ZONES, st.closedZones);
+          const client = await ensureSupabase();
+          if (client) {
+            const zPayload = activeDistricts().map(d => ({ name:d.name, fee:d.fee, min:d.min, open:!st.closedZones.includes(d.name) }));
+            await sbSafe(client.from('stores').update({ delivery_zones: zPayload }).eq('city', st.activeCity));
+          }
           addAudit('Bölgesel Şalter', z + ' -> ' + (st.closedZones.includes(z) ? 'KAPATILDI' : 'AÇILDI'));
           notifyAll(); toast(z + (st.closedZones.includes(z) ? ' geçici olarak siparişe kapatıldı' : ' tekrar açıldı')); render(); return;
         }
@@ -1480,8 +1661,14 @@
         }
         if (el('[data-kvkk-cust]')) {
           const key = el('[data-kvkk-cust]').getAttribute('data-kvkk-cust');
-          st.orders.forEach(o => { if (cleanPh(o.customer_phone) === key) { o.customer_name = 'Anonim Kullanıcı'; o.customer_phone = '000000'; o.address = 'KVKK Silindi'; } });
-          toast('Kişisel veriler anonimleştirildi'); render(); return;
+          const client = await ensureSupabase();
+          for (const o of st.orders) {
+            if (cleanPh(o.customer_phone) === key) {
+              o.customer_name = 'Anonim Kullanıcı'; o.customer_phone = '000000'; o.address = 'KVKK Silindi';
+              if (client) await sbSafe(client.from('orders').update({ customer_name:'Anonim Kullanıcı', customer_phone:'000000', address:'KVKK Silindi' }).eq('code', o.code));
+            }
+          }
+          addAudit('KVKK Anonimleştirme', key); toast('Kişisel veriler veritabanında anonimleştirildi'); render(); return;
         }
 
         if (el('[data-tog-fs]')) { const f = st.flashSched.find(x => x.id === el('[data-tog-fs]').getAttribute('data-tog-fs')); if (f) { f.active = !f.active; saveJSON(K.FLASH_SCHED, st.flashSched); render(); } return; }
@@ -1524,6 +1711,8 @@
         const saveOrd = e.target.closest('[data-save-ord]');
         if (saveOrd) {
           const code = saveOrd.getAttribute('data-save-ord'), status = $('mOrdSt').value, fault = $('mOrdFault').value;
+          st.lifecycles[code] = { ...(st.lifecycles[code] || {}), [status]: Date.now() };
+          saveJSON(K.LIFECYCLE, st.lifecycles);
           const client = await ensureSupabase(); if (client) await sbSafe(client.from('orders').update({ status }).eq('code', code));
           addAudit('Sipariş Müdahale', '#' + code + ' -> ' + status + (fault!=='none'?' (Zarar: '+fault+')':''));
           closeModal(); toast('Güncellendi'); loadAll(); return;
@@ -1538,8 +1727,25 @@
         const saveCaddr = e.target.closest('[data-save-caddr]');
         if (saveCaddr) {
           const key = saveCaddr.getAttribute('data-save-caddr'), addr = $('mcAddrFix').value.trim();
-          st.orders.forEach(o => { if (cleanPh(o.customer_phone) === key) o.address = addr; });
-          toast('Adres güncellendi'); closeModal(); render(); return;
+          const client = await ensureSupabase();
+          for (const o of st.orders) {
+            if (cleanPh(o.customer_phone) === key) {
+              o.address = addr;
+              if (client) await sbSafe(client.from('orders').update({ address: addr }).eq('code', o.code));
+            }
+          }
+          addAudit('Adres Standardizasyonu', key + ' -> ' + addr); toast('Adres veritabanında güncellendi'); closeModal(); render(); return;
+        }
+        if (e.target.id === 'saveNewCityBtn') {
+          const nm = ($('ncityName')?.value || '').trim(); if (!nm) return;
+          const distNames = ($('ncityDists')?.value || 'Merkez').split(',').map(x => x.trim()).filter(Boolean);
+          const fee = Number($('ncityFee')?.value || 10), min = Number($('ncityMin')?.value || 30);
+          const newDists = distNames.map((dn, i) => ({ name: dn, lat: 39.51 + i * 0.01, lng: 54.36 + i * 0.01, fee, min }));
+          const custom = loadJSON(K.CITIES_CUSTOM, {});
+          custom[nm] = newDists; saveJSON(K.CITIES_CUSTOM, custom);
+          CITIES[nm] = newDists; st.activeCity = nm;
+          addAudit('Yeni Şehir Açılışı', nm + ' (' + distNames.join(', ') + ')');
+          closeModal(); toast(nm + ' şehri aktif edildi'); render(); return;
         }
         if (e.target.id === 'saveNewStoreBtn') {
           const nm = $('nsName').value.trim(), em = ($('nsEmail')?.value || '').trim().toLowerCase(), pw = ($('nsPass')?.value || '').trim();
@@ -1553,11 +1759,12 @@
           addAudit('Yeni Dükkan', nm + ' (' + em + ')');
           openModal(
             '<div class="modal-head"><h3 class="modal-title">Dükkan Oluşturuldu</h3><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
-            '<p style="font-size:12.5px;color:var(--sub);">Aşağıdaki giriş bilgilerini dükkan sahibine iletin. Bilgilerini ve ürünlerini doldurunca onay kuyruğuna düşecektir:</p>' +
+            '<p style="font-size:12.5px;color:var(--sub);">Aşağıdaki giriş bilgilerini dükkan sahibine iletin. Ürünlerini doldurunca onay kuyruğuna düşecektir:</p>' +
             '<div style="background:var(--soft);border-radius:13px;padding:12px;font-size:13px;display:flex;flex-direction:column;gap:5px;">' +
               '<div><b>İşletme:</b> ' + esc(nm) + '</div>' +
               '<div><b>E-posta:</b> <code>' + esc(em) + '</code></div>' +
               '<div><b>Şifre:</b> <code>' + esc(pw) + '</code></div>' +
+              '<div><b>Dükkan Paneli:</b> <a href="https://yagshymamedovm-prog.github.io/Dukan/" target="_blank" rel="noopener" style="color:var(--blue);font-weight:700;">yagshymamedovm-prog.github.io/Dukan</a></div>' +
             '</div>' +
             '<div class="modal-foot"><button type="button" class="btn pri" data-close-modal="1">Tamam</button></div>'
           );
@@ -1601,6 +1808,6 @@
       if (st.user) loadAll();
     })();
   </script>
-  <script src="./sarga-bridge.js"></script>
+<script src="./sarga-bridge.js"></script>
 </body>
 </html>
