@@ -1212,6 +1212,8 @@
     if (!mainEl) return;
 
     if (tab === 'bi') {
+      const oldWrap = document.getElementById('sargaBiProWrap');
+      if (oldWrap) oldWrap.remove();
       const wrap = document.createElement('div');
       wrap.id = 'sargaBiProWrap';
       wrap.innerHTML = renderBIPro(H);
@@ -1223,6 +1225,8 @@
     const chipsBox = panel && panel.querySelector('.toolbar > .chips');
     if (!chipsBox) return;
 
+    const existingProBtn = chipsBox.querySelector('[data-pro-tab]');
+    if (existingProBtn) existingProBtn.remove();
     const isProActive = pState.activeView === tab;
     const proBtn = document.createElement('button');
     proBtn.type = 'button';
@@ -1246,12 +1250,22 @@
     }
   }
 
+  // Capture-phase nav reset so clicking same sidebar tab exits Pro view cleanly
+  document.addEventListener('click', e => {
+    if (e.target && e.target.closest && e.target.closest('[data-nav]')) {
+      pState.activeView = null;
+    }
+    if (e.target && e.target.closest && e.target.closest('#refBtn')) {
+      const H = getCtx();
+      if (H) setTimeout(() => pullBridgeProTelemetry(H), 250);
+    }
+  }, true);
+
   // ===== GLOBAL PRO EVENT DELEGATION =====
   document.addEventListener('click', async e => {
     const H = getCtx();
     if (!H) return;
     const t = e.target;
-    if (t.closest && t.closest('[data-nav]')) { pState.activeView = null; }
 
     const pt = t.closest && t.closest('[data-pro-tab]');
     if (pt) {
@@ -1308,7 +1322,9 @@
     else if (act === 'addPreorder') {
       const cust = ($('proPoCust')?.value || '').trim(), dt = $('proPoTime')?.value || '';
       if (!cust || !dt) { H.toast('Müşteri ve teslimat tarihi zorunlu'); return; }
-      pState.preorders.unshift({ id: 'po_' + Date.now(), storeId: $('proPoStore')?.value || '', customerName: cust, address: ($('proPoAddr')?.value || '').trim(), total: Number($('proPoTotal')?.value || 0), note: ($('proPoNote')?.value || '').trim(), deliverAt: dt, dispatched: false });
+      const phMatch = cust.match(/(\+?\d[\d\s-]{6,})/);
+      const phone = phMatch ? phMatch[1].trim() : '';
+      pState.preorders.unshift({ id: 'po_' + Date.now(), storeId: $('proPoStore')?.value || '', customerName: cust, phone, address: ($('proPoAddr')?.value || '').trim(), total: Number($('proPoTotal')?.value || 0), note: ($('proPoNote')?.value || '').trim(), deliverAt: dt, dispatched: false });
       H.saveJSON(PK.PREORDERS, pState.preorders); H.toast('Ön sipariş planlandı (60 dk önce mutfağa düşecek)'); H.render();
     }
     else if (act === 'firePreorderNow') {
@@ -1435,9 +1451,9 @@
         if (g.kind === 'Eksik Hakediş Kaydı') {
           const s = H.storeById(g.storeId), rate = H.getEffectiveStoreCommRate(s);
           const fee = +(g.orderTotal * rate / 100).toFixed(2), net = +(g.orderTotal - fee).toFixed(2);
-          const row = { id: 'pay_' + (Date.now() + fixed), store_id: g.storeId, order_code: g.code, gross: g.orderTotal, fee, net, status: 'pending', created_at: new Date().toISOString() };
-          if (client) await client.from('payouts').insert([row]).catch(() => {});
-          H.st.payouts.unshift(row); fixed++;
+          const dbRow = { store_id: g.storeId, order_code: g.code, gross: g.orderTotal, fee, net, status: 'pending' };
+          if (client) await client.from('payouts').insert([dbRow]).catch(() => {});
+          H.st.payouts.unshift({ id: 'pay_' + (Date.now() + fixed), ...dbRow, created_at: new Date().toISOString() }); fixed++;
         }
       }
       H.toast(fixed + ' eksik hakediş kaydı tamamlandı'); H.render();
@@ -1645,14 +1661,45 @@
     afterRender();
   }, 350);
 
+  window.addEventListener('sarga:config-updated', ev => {
+    const H = getCtx();
+    if (!H || !ev.detail) return;
+    const { key, value } = ev.detail;
+    if (key === 'checkout_errors' && value) { pState.checkoutErrors = value; H.render(); }
+    else if (key === 'slow_queries' && Array.isArray(value)) { pState.slowQueries = value; H.saveJSON(PK.SLOW_Q, value); }
+    else if (key === 'courier_telemetry' && value && typeof value === 'object') { H.st.courierTelemetry = value; }
+    else if (key === 'portal_telemetry_live' && Array.isArray(value)) {
+      const seen = new Set(H.st.telemetry.map(x => x.id));
+      const fresh = value.filter(x => x && x.id && !seen.has(x.id));
+      if (fresh.length) {
+        H.st.telemetry = [...fresh, ...H.st.telemetry].slice(0, 120);
+        H.saveJSON(H.K.TELEMETRY, H.st.telemetry);
+        if (pState.smsEsc && pState.smsEsc.onCriticalErr) {
+          triggerSmsEscalation(H, 'critical_err', 'Portal Hatası (' + fresh[0].portal + '): ' + fresh[0].msg);
+        }
+        H.render();
+      }
+    }
+  });
+
   setInterval(() => {
     const H = getCtx();
     if (!H || !H.st || !H.st.user) return;
     tickPreOrders(H);
-    const pc = pState.probeCfg;
-    if (pc && pc.enabled && pc.intervalMin > 0 && document.visibilityState === 'visible') {
-      if ((Date.now() - Number(pState.probeStatus.lastRun || 0)) >= pc.intervalMin * 60000) {
-        runHealthProbe(H, false);
+    if (document.visibilityState === 'visible') {
+      pullBridgeProTelemetry(H);
+      // 5+ min unaccepted orders SMS escalation
+      if (pState.smsEsc && pState.smsEsc.enabled && pState.smsEsc.onDelayed5m) {
+        const delayed = H.cityOrders().filter(o => o.status === 'new' && (Date.now() - H.orderTs(o)) > 5 * 60000);
+        if (delayed.length) {
+          triggerSmsEscalation(H, 'delayed_5m', delayed.length + ' sipariş 5+ dakikadır dükkan onayı bekliyor (#' + delayed[0].code + ')');
+        }
+      }
+      const pc = pState.probeCfg;
+      if (pc && pc.enabled && pc.intervalMin > 0) {
+        if ((Date.now() - Number(pState.probeStatus.lastRun || 0)) >= pc.intervalMin * 60000) {
+          runHealthProbe(H, false);
+        }
       }
     }
   }, 60000);
