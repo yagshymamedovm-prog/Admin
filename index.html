@@ -3572,6 +3572,7 @@
 
         if (st.tab === 'bi') setTimeout(initBiMap, 60);
         if (st.tab === 'orders' && st.ordSub === 'livemap') setTimeout(initDispatchMap, 60);
+        if (window.__HQ_AFTER_RENDER) window.__HQ_AFTER_RENDER();
       }
 
       // ===== EVENTS =====
@@ -4756,10 +4757,18 @@
         }
       }, 60000);
 
+      window.__HQ = {
+        st, K, CITIES, ROLES, SEC_LABELS, ST_LABELS, $, esc, cleanPh, fmt, fmtDate, toast, ico,
+        saveJSON, loadJSON, bridgePublish, ensureSupabase, addAudit, notifyAll, openModal, closeModal,
+        openPrintDoc, downloadCsv, cityStores, cityOrders, activeDistricts, storeById, orderTs,
+        getStoreLiveState, isStoreSuspended, getEffectiveStoreCommRate, buildCustomers, render, loadAll, loadTable
+      };
+
       render();
       if (st.user) loadAll();
     })();
   </script>
+<script src="./sarga-hq-pro.js"></script>
 <script src="./sarga-bridge.js"></script>
 </body>
 </html>
