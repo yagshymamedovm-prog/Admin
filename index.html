@@ -1505,6 +1505,26 @@
             .on('postgres_changes', { event:'*', schema:'public', table:'store_campaign_joins' }, () => scheduleTableReload('store_campaign_joins'))
             .on('postgres_changes', { event:'*', schema:'public', table:'couriers' }, () => scheduleTableReload('couriers'))
             .on('postgres_changes', { event:'*', schema:'public', table:'abandoned_carts' }, () => scheduleTableReload('abandoned_carts'))
+            .on('postgres_changes', { event:'*', schema:'public', table:'sarga_config' }, payload => {
+              const row = payload && payload.new;
+              if (!row || !row.key || st.finDemoActive) return;
+              if (row.key === 'live_chats' && Array.isArray(row.value)) {
+                st.liveChats = row.value; saveJSON(K.LIVE_CHATS, st.liveChats);
+                if (!document.activeElement || document.activeElement.id !== 'liveChatInp') render();
+              } else if (row.key === 'chat_cfg' && row.value && typeof row.value === 'object') {
+                st.chatCfg = { store:true, courier:true, customer:false, ...row.value }; saveJSON('sarga_hq_chat_cfg_v5', st.chatCfg); render();
+              } else if (row.key === 'comm_approvals' && row.value && typeof row.value === 'object') {
+                st.commApprovals = { ...st.commApprovals, ...row.value }; saveJSON(K.COMM_APPROVALS, st.commApprovals); render();
+              } else if (row.key === 'coupon_meta' && row.value && typeof row.value === 'object') {
+                st.couponMeta = { ...st.couponMeta, ...row.value }; saveJSON('sarga_hq_cp_meta_v5', st.couponMeta); render();
+              } else if (row.key === 'courier_telemetry' && row.value && typeof row.value === 'object') {
+                st.courierTelemetry = row.value;
+              } else if (row.key === 'portal_telemetry_live' && Array.isArray(row.value)) {
+                const seenIds = new Set(st.telemetry.map(x => x.id));
+                const incoming = row.value.filter(x => x && x.id && !seenIds.has(x.id));
+                if (incoming.length) { st.telemetry = [...incoming, ...st.telemetry].slice(0, 120); saveJSON(K.TELEMETRY, st.telemetry); }
+              }
+            })
             .subscribe();
         } catch {}
       }
@@ -9598,7 +9618,14 @@
         if (el('#sendLiveChatBtn')) {
           const c = st.liveChats.find(x => x.id === st.activeChatId), txt = ($('liveChatInp')?.value || '').trim();
           if (!c || !txt) return;
-          c.msgs.push({ from:'me', text:txt, ts:Date.now() }); saveJSON(K.LIVE_CHATS, st.liveChats); bridgePublish('live_chats', st.liveChats);
+          if ($('liveChatInp')) $('liveChatInp').value = '';
+          const tid = String(c.targetId || c.storeId || c.id || '');
+          if (!st.sandboxMode && window.SARGA_BRIDGE && typeof window.SARGA_BRIDGE.appendLiveChatMessage === 'function') {
+            const updated = await window.SARGA_BRIDGE.appendLiveChatMessage(c.role || 'store', tid, c.who || tid, 'me', txt);
+            if (Array.isArray(updated)) { st.liveChats = updated; saveJSON(K.LIVE_CHATS, st.liveChats); }
+          } else {
+            c.msgs.push({ from:'me', text:txt, ts:Date.now() }); saveJSON(K.LIVE_CHATS, st.liveChats); bridgePublish('live_chats', st.liveChats);
+          }
           if (c.role === 'store' && (c.storeId || c.targetId)) {
             const sid = c.storeId || c.targetId;
             st.directNotice[sid] = { id:'chat_'+Date.now(), storeId:sid, title:'Canlı Destek (' + (st.user?.name||'Admin') + ')', tone:'info', text:txt, ts:Date.now(), active:true };
@@ -10793,7 +10820,7 @@
           const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([dump], { type:'application/json' })); a.download = 'sarga-yedek-' + new Date().toISOString().slice(0,10) + '.json'; a.click();
           toast('JSON yedeği indirildi'); return;
         }
-        if (el('#forceUpdateBtn')) { bridgePublish('force_update_ts', Date.now()); notifyAll(); toast('Uygulamalara güncelleme sinyali yayınlandı'); return; }
+        if (el('#forceUpdateBtn')) { const nowTs = Date.now(); bridgePublish('force_update', { version:'v' + nowTs, ts:nowTs }); bridgePublish('force_update_ts', nowTs); notifyAll(); toast('Uygulamalara güncelleme sinyali yayınlandı'); return; }
         if (el('#addWhBtn')) { const u = $('whUrlInp').value.trim(); if (u) { st.webhooks.push(u); saveJSON(K.WEBHOOKS, st.webhooks); bridgePublish('webhooks', st.webhooks); render(); } return; }
         if (el('[data-del-wh]')) { st.webhooks.splice(+el('[data-del-wh]').getAttribute('data-del-wh'), 1); saveJSON(K.WEBHOOKS, st.webhooks); bridgePublish('webhooks', st.webhooks); render(); return; }
         if (el('[data-tag-tk]')) {
