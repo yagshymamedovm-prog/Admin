@@ -631,7 +631,19 @@
       const loadJSON = (k, f) => { try { const r = localStorage.getItem(k); return r ? JSON.parse(r) : f; } catch { return f; } };
       const saveJSON = (k, v) => { if (typeof st !== 'undefined' && (st.sandboxMode || st.finDemoActive)) return; try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
 
-      const DEFAULT_DEV_USER = { email:'admin@sarga.tm', name:'Merkez Yönetici', role:'super', city:'ALL' };
+      // Canlı sürüme ilk geçişte cihazdaki eski demo önbelleğini bir defalık temizle
+      if (localStorage.getItem('sarga_hq_prod_live_v1') !== '1') {
+        [
+          K.DB_CACHE, K.COURIERS, K.EXPENSES, K.FLASH_SCHED, K.CO_CAMPAIGNS,
+          K.HOLIDAYS, K.MASTER_POOL, K.CROSS_SELL, K.HANDOVER, K.LEGAL_ACC,
+          K.BARCODE_DICT, K.TREND_SEARCH, K.LIVE_CHATS, K.CSAT_LOGS, K.CHANGELOG,
+          K.SEARCH_PINS, K.ABANDONED, K.AUDIT, K.DISPUTES, K.TELEMETRY,
+          K.COD_SETTLED, K.DIRECT_NOTICE,
+          'sarga_hq_pin_spots_v8', 'sarga_hq_influencers_v8', 'sarga_hq_cr_breaks_v8'
+        ].forEach(k => localStorage.removeItem(k));
+        localStorage.setItem('sarga_hq_prod_live_v1', '1');
+      }
+
       const savedSess = (() => { try { return JSON.parse(sessionStorage.getItem(K.SESSION) || 'null'); } catch { return null; } })();
       const savedNav = (() => { try { return JSON.parse(sessionStorage.getItem('sarga_hq_nav_v5') || 'null') || {}; } catch { return {}; } })();
       function saveNavState() {
@@ -648,12 +660,11 @@
       }
 
       const st = {
-        user: savedSess || DEFAULT_DEV_USER,
+        user: savedSess || null,
         locked: false,
         lastActiveTs: Date.now(),
         accounts: loadJSON(K.ACCOUNTS, [
-          { email:'admin@sarga.tm', pass:'123456', name:'Merkez Yönetici', role:'super', city:'ALL', isOwner:true, twoFaChannel:'email', phone:'' },
-          { email:'balkan@sarga.tm', pass:'Balkan2026!', name:'Balkanabat Sorumlusu', role:'city', city:'Balkanabat', twoFaChannel:'email', phone:'' }
+          { email:'admin@sarga.tm', pass:'123456', name:'Merkez Yönetici', role:'super', city:'ALL', isOwner:true, twoFaChannel:'email', phone:'' }
         ]),
         founderSec: loadJSON('sarga_hq_founder_sec_v5', { recoveryHash:'', hint:'', updatedAt:0 }),
         pending2FaUser: null,
@@ -719,9 +730,7 @@
         abStoreFilter: 'ALL',
         npsList: loadJSON(K.NPS, []),
         storesMeta: loadJSON(K.STORES_META, {}),
-        couriers: loadJSON(K.COURIERS, [
-          { id:'cr_1', name:'Merdan Ataýew', phone:'+993 65 12 34 56', vehicle:'Motor', plate:'BN 4421', zone:'Merkez (1–6. Kvartal)', city:'Balkanabat', maxCap:3, active:true, equip:'Çanta #04, POS #02', lastMoveTs:Date.now() }
-        ]),
+        couriers: loadJSON(K.COURIERS, []),
         storeCouriers: [],
         storeCourierApprovals: loadJSON('sarga_hq_st_cr_app_v5', {}),
         courierMeta: loadJSON('sarga_hq_cr_meta_v5', {}),
@@ -748,11 +757,7 @@
         zoneFitPending: false,
         zoneMapBearing: 0,
         zoneMapStyle: 'street',
-        expenses: loadJSON(K.EXPENSES, [
-          { id:1, title:'Supabase & Harita Sunucu', amount:350, cat:'Altyapı' },
-          { id:2, title:'SMS Gateway Paketi', amount:220, cat:'İletişim' },
-          { id:3, title:'Balkanabat Ofis & Operasyon', amount:1800, cat:'Operasyon' }
-        ]),
+        expenses: loadJSON(K.EXPENSES, []),
         pricing: loadJSON(K.PRICING, { surgeMult:1.0, vatRate:15, commissionSplitPct:50, cashbackFood:2, cashbackMarket:1, refReward:15, refMinOrder:40, storeCancelFee:0, storeCancelFeeFrom:0, roadClosures:[] }),
         cms: loadJSON(K.CMS, {
           specialEvent:'normal', fleetNotice:'', storeNotice:'',
@@ -766,16 +771,11 @@
           hourlyBoost:{ enabled:true, morning:'bakery', noon:'restaurant', afternoon:'market', evening:'restaurant' }
         }),
         closedZones: loadJSON(K.CLOSED_ZONES, []),
-        flashSched: loadJSON(K.FLASH_SCHED, [{ id:'fs_1', title:'Cuma Akşamı Ücretsiz Teslimat', day:'Cuma', start:'19:00', end:'22:00', active:true }]),
-        coCampaigns: loadJSON(K.CO_CAMPAIGNS, [{ id:'cc_1', storeName:'Altyn Saçak', title:'Hafta Sonu Pilav %15 İndirim', sargaShare:30, status:'pending' }]),
-        holidays: loadJSON(K.HOLIDAYS, [{ id:'hl_1', name:'Tarafsızlık Bayramı', date:'2026-12-12', confirmedStores:1 }]),
-        masterPool: loadJSON(K.MASTER_POOL, [
-          { id:'mp_1', title:'19 L İçme Suyu Damacana', cat:'Su', unit:'19 L', price:25 },
-          { id:'mp_2', title:'Tam Yağlı Süt %3,2', cat:'Süt', unit:'1 L', price:14 },
-          { id:'mp_3', title:'Tandır Ekmeği (Sıcak)', cat:'Fırın', unit:'1 adet', price:5 },
-          { id:'mp_4', title:'Gezegen Kola 1 L', cat:'İçecek', unit:'1 L', price:15 }
-        ]),
-        crossSell: loadJSON(K.CROSS_SELL, [{ triggerCat:'Ana Yemek', suggestCat:'İçecek', label:'Pilav yanına soğuk ayran/kola öner' }]),
+        flashSched: loadJSON(K.FLASH_SCHED, []),
+        coCampaigns: loadJSON(K.CO_CAMPAIGNS, []),
+        holidays: loadJSON(K.HOLIDAYS, []),
+        masterPool: loadJSON(K.MASTER_POOL, []),
+        crossSell: loadJSON(K.CROSS_SELL, []),
         legal: loadJSON(K.LEGAL, {
           userTerms:   { ver:'v2.1', mandatory:true,  text:'Sarga Kullanıcı Sözleşmesi — Balkanabat operasyon şartları.' },
           privacy:     { ver:'v1.4', mandatory:true,  text:'Kişisel veriler ve konum bilgileri yalnızca teslimat amacıyla işlenir.' },
@@ -788,13 +788,10 @@
           onway: 'Sarga: Kurýerimiz #{{code}} sargydynyz bilen yolda!'
         }),
         webhooks: loadJSON(K.WEBHOOKS, []),
-        handoverNotes: loadJSON(K.HANDOVER, ['Balkanabat açılış haftası: 1–6. Kvartal kurye yoğunluğu kontrol edilecek.']),
+        handoverNotes: loadJSON(K.HANDOVER, []),
         custWallets: loadJSON(K.WALLETS, {}),
         audit: loadJSON(K.AUDIT, []),
-        legalAcceptances: loadJSON(K.LEGAL_ACC, [
-          { user:'Merdan Ataýew (+993 65 12 34 56)', doc:'Kullanıcı Sözleşmesi', ver:'v2.1', ts:Date.now()-7200000 },
-          { user:'Altyn Saçak (İş Ortağı)', doc:'Satıcı Sözleşmesi', ver:'v1.8', ts:Date.now()-3600000 }
-        ]),
+        legalAcceptances: loadJSON(K.LEGAL_ACC, []),
         lifecycles: loadJSON(K.LIFECYCLE, {}),
         zeroSearches: loadJSON(K.ZERO_SEARCH, []),
         bannerStats: loadJSON(K.BANNER_STATS, { clicks: 0, orders: 0 }),
@@ -825,20 +822,14 @@
           { id:'ct_4', name:'Nalbur & Yapı', subs:'Boya, Hırdavat, Elektrik, Tesisat', icon:'🔧', active:true },
           { id:'ct_5', name:'Çiçek & Hediye', subs:'Buket, Aranjman, Çikolata', icon:'💐', active:true }
         ]),
-        barcodeDict: loadJSON(K.BARCODE_DICT, [
-          { ean:'8690504012345', title:'Tam Yağlı Süt 1 L', cat:'Market & İçecek', unit:'1 L', price:14 },
-          { ean:'4600123456789', title:'19 L İçme Suyu Damacana', cat:'Market & İçecek', unit:'19 L', price:25 }
-        ]),
+        barcodeDict: loadJSON(K.BARCODE_DICT, []),
         dietTags: loadJSON(K.DIET_TAGS, [
           { id:'dt_1', name:'Helal', active:true }, { id:'dt_2', name:'Yerli Üretim', active:true },
           { id:'dt_3', name:'Vejetaryen', active:true }, { id:'dt_4', name:'Şekersiz', active:true },
           { id:'dt_5', name:'Glütensiz', active:true }
         ]),
         prodTranslations: loadJSON(K.TRANSLATIONS, {}),
-        trendSearches: loadJSON(K.TREND_SEARCH, [
-          { term:'Pilav', count:142 }, { term:'Tandır Ekmeği', count:118 },
-          { term:'19L Su', count:96 }, { term:'Tavuk Döner', count:88 }, { term:'Süt 1L', count:74 }
-        ]),
+        trendSearches: loadJSON(K.TREND_SEARCH, []),
         brokenImgResults: [],
         heavyImgResults: [],
         imgScanRunning: false,
@@ -886,14 +877,10 @@
         finSimCfg: null,
         commApprovals: loadJSON(K.COMM_APPROVALS, {}),
         mktGrowthSub: savedNav.mktGrowthSub || 'roi',
-        liveChats: loadJSON(K.LIVE_CHATS, [
-          { id:'ch_1', who:'Altyn Saçak (Dükkan)', role:'store', storeId:'altyn_sac', unread:1, msgs:[{ from:'them', text:'Merhaba, kurye havuzundan destek alabilir miyiz?', ts:Date.now()-600000 }] }
-        ]),
-        activeChatId: 'ch_1',
+        liveChats: loadJSON(K.LIVE_CHATS, []),
+        activeChatId: '',
         disputes: loadJSON(K.DISPUTES, []),
-        csatLogs: loadJSON(K.CSAT_LOGS, [
-          { id:'cs_1', ticketId:'T-101', agent:'Merkez Yönetici', score:5, note:'Hızlı çözüm', respMin:3, ts:Date.now()-86400000 }
-        ]),
+        csatLogs: loadJSON(K.CSAT_LOGS, []),
         mergedCusts: loadJSON(K.MERGED_CUSTS, []),
         secCfg: loadJSON(K.SEC_CFG, {
           deviceBlocks: [], ipLockEnabled: false, allowedDevices: [],
@@ -917,12 +904,8 @@
         ]),
         telemetry: loadJSON(K.TELEMETRY, []),
         backupCfg: loadJSON(K.BACKUP_CFG, { enabled:true, hour:'03:00', encrypt:true, lastBackupAt:0, lastFile:'' }),
-        changelogs: loadJSON(K.CHANGELOG, [
-          { id:'cl_1', ver:'v5.0', target:'all', title:'Yeni Yardım Merkezi & Canlı Duyuru Şeridi', notes:'Okudum ile kapanan duyuru şeridi, 3 sekmeli kılavuz/destek/öneri ve kurye bordrosu eklendi.', ts:Date.now()-86400000 }
-        ]),
-        searchPins: loadJSON(K.SEARCH_PINS, [
-          { id:'spn_1', keyword:'pilav', storeId:'altyn_sac', prodTitle:'' }
-        ]),
+        changelogs: loadJSON(K.CHANGELOG, []),
+        searchPins: loadJSON(K.SEARCH_PINS, []),
         homeRails: loadJSON(K.HOME_RAILS, [
           { id:'rail_free_del', title:'Ücretsiz Teslimat', subtitle:'Teslimat ücreti ödemeden', type:'stores', filter:'free_delivery', ids:[], active:true },
           { id:'rail_coupon_prods', title:'Kuponlu & Fırsatlı Ürünler', subtitle:'İndirimli ve kampanyalı seçimler', type:'products', filter:'coupon_deals', ids:[], active:true }
@@ -8474,7 +8457,19 @@
 
       // ===== MAIN RENDER =====
       function render() {
-        if (!st.user) st.user = DEFAULT_DEV_USER;
+        if (!st.user) {
+          $('root').innerHTML =
+            '<div class="login-wrap"><div class="login-card">' +
+              '<div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;">' +
+                '<div class="brand-logo" style="width:42px;height:42px;">' + LOGO_SVG + '</div>' +
+                '<div><div class="brand-name" style="font-size:18px;">Sarga HQ</div><div class="meta-line">Yönetim Paneli Girişi</div></div>' +
+              '</div>' +
+              (st.pending2FaUser
+                ? '<form id="twoFaForm"><div class="field"><label>6 Haneli 2FA Kodu</label><input id="twoFaInp" required maxlength="6" placeholder="000000" /></div><button type="submit" class="btn pri" style="width:100%;justify-content:center;margin-top:12px;">Doğrula</button></form>'
+                : '<form id="loginForm"><div class="field"><label>E-posta</label><input id="lgEmail" type="email" required placeholder="admin@sarga.tm" /></div><div class="field" style="margin-top:10px;"><label>Şifre</label><input id="lgPass" type="password" required placeholder="••••••" /></div><button type="submit" class="btn pri" style="width:100%;justify-content:center;margin-top:14px;">Giriş Yap</button></form>') +
+            '</div></div>';
+          return;
+        }
         st.locked = false;
 
         if (!canTab(st.tab)) st.tab = ROLES[st.user.role].tabs[0];
@@ -10154,7 +10149,12 @@
 
         if (el('#refBtn')) { loadAll(); toast('Güncellendi'); return; }
         if (el('#themeBtn')) { st.dark = !st.dark; document.body.classList.toggle('dark', st.dark); localStorage.setItem(K.DARK, st.dark?'1':'0'); render(); return; }
-        if (el('#lockBtn') || el('#outBtn') || el('#outTopBtn')) { toast('Şifre ve giriş ekranı şu an kapalı'); return; }
+        if (el('#lockBtn') || el('#outBtn') || el('#outTopBtn')) {
+          st.user = null; st.pending2FaUser = null;
+          sessionStorage.removeItem(K.SESSION);
+          if (sb) sb.auth.signOut().catch(() => {});
+          render(); return;
+        }
 
         // Modals
         if (el('[data-view-order]')) { openOrderModal(el('[data-view-order]').getAttribute('data-view-order')); return; }

@@ -78,9 +78,7 @@
     const lj = H.loadJSON;
     pState.batchCfg = lj(PK.BATCH_CFG, { enabled: false, maxDistMeters: 300, maxGroupSize: 3, sameStoreOnly: false });
     pState.preorders = lj(PK.PREORDERS, []);
-    pState.pinSpots = lj(PK.PIN_SPOTS, [
-      { id: 'ps_1', city: 'Balkanabat', label: '6. Kvartal 14. Bina (Arka Giriş)', lat: 39.5124, lng: 54.3692, hits: 3, fixed: true }
-    ]);
+    pState.pinSpots = lj(PK.PIN_SPOTS, []);
     pState.vehRules = lj(PK.VEH_RULES, [
       { id: 'vr_1', name: '19L Damacana (3+ Adet)', keywords: 'damacana,19 l,19l,su 19', minQty: 3, vehicle: 'Araba', active: true },
       { id: 'vr_2', name: 'Nalbur / Boya / Çimento', keywords: 'boya,çimento,alçı,koli,nalbur', minQty: 1, vehicle: 'Araba', active: true }
@@ -97,9 +95,7 @@
     pState.smsCred = lj(PK.SMS_CRED, { remaining: 2500, lowThreshold: 300, avgOtpSec: 4.2, sentToday: 0, logs: [] });
     pState.incidents = lj(PK.INCIDENTS, []);
     pState.priceFloor = lj(PK.PRICE_FLOOR, { enabled: true, minRatioPct: 30 });
-    pState.influencers = lj(PK.INFLUENCERS, [
-      { id: 'inf_1', name: 'Balkanabat Gurme', code: 'GURME10', pct: 10, commPct: 5, active: true }
-    ]);
+    pState.influencers = lj(PK.INFLUENCERS, []);
     pState.partnerRefs = lj(PK.PARTNER_REFS, []);
     pState.bdayCfg = lj(PK.BDAY_CFG, { enabled: true, bdayPct: 20, annivPct: 15, minOrder: 40, smsTpl: 'Doğum gününüz kutlu olsun! {{code}} koduyla %{{pct}} indirim sizi bekliyor.', birthdays: {} });
     pState.sanctions = lj(PK.SANCTIONS, []);
