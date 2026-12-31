@@ -1157,7 +1157,37 @@
         if (window.SARGA_BRIDGE && typeof window.SARGA_BRIDGE.publishConfig === 'function') {
           return window.SARGA_BRIDGE.publishConfig(key, val);
         }
-        return ensureSupabase().then(c => c ? Promise.resolve(c.from('sarga_config').upsert([{ key, value: val, updated_at: new Date().toISOString() }])).catch(() => {}) : null);
+        return ensureSupabase().then(c => c ? Promise.resolve(c.from('sarga_config').upsert([{ key, value: val, updated_at: new Date().toISOString() }], { onConflict: 'key' })).catch(() => {}) : null);
+      }
+
+      async function saveAndPublishHomeRails(auditAction, auditDetail) {
+        if (!Array.isArray(st.homeRails)) st.homeRails = [];
+        saveJSON(K.HOME_RAILS, st.homeRails);
+        st.cms = { ...(st.cms || {}), homeRails: st.homeRails };
+        saveJSON(K.CMS, st.cms);
+        if (auditAction) addAudit(auditAction, auditDetail || (st.homeRails.length + ' şerit'));
+        bridgePublish('home_rails', st.homeRails);
+        bridgePublish('cms', st.cms);
+        notifyAll();
+        if (st.sandboxMode || st.finDemoActive) return true;
+        const client = await ensureSupabase();
+        if (!client || !navigator.onLine) {
+          st.homeRailsSyncTxt = 'Çevrimdışı (yerel kayıt)';
+          toast('İnternet yok — yerel kaydedildi');
+          render();
+          return false;
+        }
+        const nowIso = new Date().toISOString();
+        const { error } = await client.from('sarga_config').upsert([{ key: 'home_rails', value: st.homeRails, updated_at: nowIso }], { onConflict: 'key' });
+        if (error) {
+          st.homeRailsSyncTxt = 'Supabase Hata: ' + error.message;
+          toast('Supabase kayıt hatası: ' + error.message);
+          render();
+          return false;
+        }
+        st.homeRailsSyncTxt = 'Supabase ✓ · ' + new Date().toLocaleTimeString('tr-TR', { hour:'2-digit', minute:'2-digit' });
+        render();
+        return true;
       }
 
       const HQ_I18N = {
@@ -1522,6 +1552,9 @@
                 st.commApprovals = { ...st.commApprovals, ...row.value }; saveJSON(K.COMM_APPROVALS, st.commApprovals); render();
               } else if (row.key === 'coupon_meta' && row.value && typeof row.value === 'object') {
                 st.couponMeta = { ...st.couponMeta, ...row.value }; saveJSON('sarga_hq_cp_meta_v5', st.couponMeta); render();
+              } else if (row.key === 'home_rails' && Array.isArray(row.value)) {
+                st.homeRails = row.value; saveJSON(K.HOME_RAILS, st.homeRails);
+                if (!$('modalOv')?.classList.contains('open')) render();
               } else if (row.key === 'courier_telemetry' && row.value && typeof row.value === 'object') {
                 st.courierTelemetry = row.value;
               } else if (row.key === 'portal_telemetry_live' && Array.isArray(row.value)) {
@@ -5932,37 +5965,49 @@
 
           if (lSub === 'collections') {
             const fltLbls = {
-              free_delivery:'Ücretsiz Teslimat', fast:'En Hızlı Teslimat', high_rating:'4.7+ Yüksek Puan',
-              coupon_deals:'Kuponlu & Fırsatlı', discount_products:'İndirimli Ürünler', all:'Tümü', manual:'Elle Seçim'
+              free_delivery:'Ücretsiz Teslimat', fast:'En Hızlı', high_rating:'4.7+ Puan',
+              only_coupons:'Sadece Kuponlu', coupon_deals:'Kuponlu & Fırsatlı', discount_products:'İndirimli Ürünler', all:'Tümü', manual:'Elle Seçim'
             };
+            const secLbls = { all:'Tüm Sektörler', restaurant:'Yemek', market:'Market', hardware:'Nalbur', florist:'Çiçekçi', other:'Diğer' };
             return '<div class="panel">' + subBar + lNav +
               '<div class="toolbar">' +
-                '<span class="meta-line" style="margin:0;">Sarga ana sayfasında "Öne Çıkan Dükkanlar" üstünde yana kaydırılabilir kare şeritler olarak yayınlanır.</span>' +
-                '<button type="button" class="btn pri" id="openAddHomeRailBtn">' + ico('plus','ic-sm') + ' Yeni Vitrin Şeridi</button>' +
+                '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
+                  '<button type="button" class="btn pri" id="openAddHomeRailBtn">' + ico('plus','ic-sm') + ' Yeni Koleksiyon Ekle</button>' +
+                  '<button type="button" class="btn" id="verifyRailsSbBtn">' + ico('refresh','ic-sm') + ' Supabase Kontrol Et</button>' +
+                  (st.homeRailsSyncTxt ? '<span class="badge ' + (st.homeRailsSyncTxt.includes('Hata') ? 'danger' : 'ok') + '">' + esc(st.homeRailsSyncTxt) + '</span>' : '') +
+                '</div>' +
+                '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                  '<button type="button" class="btn" style="height:29px;font-size:11px;" data-preset-hrail="free_del">+ Ücretsiz Teslimat</button>' +
+                  '<button type="button" class="btn" style="height:29px;font-size:11px;" data-preset-hrail="only_cp">+ Kuponlu Ürünler</button>' +
+                  '<button type="button" class="btn" style="height:29px;font-size:11px;" data-preset-hrail="deals">+ İndirimli Fırsatlar</button>' +
+                '</div>' +
               '</div>' +
               (rails.length ? rails.map((r, i) => {
                 const isProd = r.type === 'products';
                 const manCnt = Array.isArray(r.ids) ? r.ids.length : 0;
-                const srcLbl = manCnt ? (manCnt + ' Manuel Seçim') : (fltLbls[r.filter] || 'Otomatik');
+                const srcLbl = manCnt ? (manCnt + ' Elle Seçim') : (fltLbls[r.filter] || 'Tümü');
+                const secLbl = secLbls[r.sector || 'all'] || 'Tüm Sektörler';
+                const cityLbl = (!r.city || r.city === 'ALL') ? 'Tüm Şehirler' : r.city;
                 return '<div class="row-card">' +
                   '<div style="min-width:0;flex:1;">' +
                     '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                       '<span class="badge">' + (i + 1) + '</span>' +
                       '<b>' + esc(r.title) + '</b>' +
-                      '<span class="badge ' + (isProd ? 'warn' : 'blue') + '">' + (isProd ? 'Kare Ürün Kartı' : 'Kare Dükkan Kartı') + '</span>' +
+                      '<span class="badge ' + (isProd ? 'warn' : 'blue') + '">' + (isProd ? 'Ürün Kartı' : 'Dükkan Kartı') + '</span>' +
                       '<span class="badge ok">' + esc(srcLbl) + '</span>' +
+                      '<span class="badge">' + esc(secLbl) + '</span>' +
+                      '<span class="badge">' + esc(cityLbl) + '</span>' +
                     '</div>' +
-                    (r.subtitle ? '<div class="meta-line">' + esc(r.subtitle) + '</div>' : '') +
                   '</div>' +
                   '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">' +
                     '<button type="button" class="btn" style="height:28px;padding:0 8px;" data-mv-hrail="' + i + '" data-dir="-1"' + (i===0?' disabled style="height:28px;padding:0 8px;opacity:.4;"':'') + '>↑</button>' +
                     '<button type="button" class="btn" style="height:28px;padding:0 8px;" data-mv-hrail="' + i + '" data-dir="1"' + (i===rails.length-1?' disabled style="height:28px;padding:0 8px;opacity:.4;"':'') + '>↓</button>' +
                     '<button type="button" class="hq-sw-wrap" data-tog-hrail="' + i + '"><span class="hq-sw-lbl">' + (r.active!==false?'Yayında':'Gizli') + '</span><span class="hq-sw' + (r.active!==false?' on':'') + '"></span></button>' +
                     '<button type="button" class="btn" style="height:28px;font-size:11px;" data-edit-hrail="' + i + '">Düzenle</button>' +
-                    '<button type="button" class="hq-ghost-x" data-del-hrail="' + i + '" title="Şeridi Sil">' + ico('trash','ic-sm') + '</button>' +
+                    '<button type="button" class="hq-ghost-x" data-del-hrail="' + i + '" title="Koleksiyonu Sil">' + ico('trash','ic-sm') + '</button>' +
                   '</div>' +
                 '</div>';
-              }).join('') : '<div class="empty">Henüz vitrin şeridi yok. Sağ üstten yeni başlık ekleyip Sarga\'da yayınlayabilirsiniz.</div>') +
+              }).join('') : '<div class="empty">Yayında koleksiyon yok (Sarga ana sayfasında sadece Öne Çıkan Dükkanlar görünür).<div style="margin-top:10px;"><button type="button" class="btn pri" id="openAddHomeRailBtn">' + ico('plus','ic-sm') + ' İlk Koleksiyonu Ekle</button></div></div>') +
             '</div>';
           }
 
@@ -7432,6 +7477,7 @@
         const typeVal = $('hrTypeSel')?.value || 'stores';
         const fltVal = $('hrFilterSel')?.value || 'all';
         const secVal = $('hrSectorSel')?.value || 'all';
+        const cityVal = $('hrCitySel')?.value || 'ALL';
         const limVal = Math.max(2, Math.min(20, Number($('hrLimitInp')?.value || 10)));
         const manIds = fltVal === 'manual' ? [...document.querySelectorAll('.hr-man-chk:checked')].map(c => c.value) : [];
 
@@ -7441,8 +7487,9 @@
           if (secVal === 'restaurant') return stp === 'restaurant' || stp === 'bakery';
           return stp === secVal;
         };
+        const cityMatch = s => !cityVal || cityVal === 'ALL' || !s.city || s.city.toLowerCase() === cityVal.toLowerCase();
 
-        const openSt = cityStores().filter(s => !isStoreSuspended(s) && s.is_open !== false && secMatch(s));
+        const openSt = st.stores.filter(s => !isStoreSuspended(s) && s.is_open !== false && secMatch(s) && cityMatch(s));
         const openIds = new Set(openSt.map(s => s.id));
         const storeCouponIds = new Set(st.coupons.filter(c => c.active !== false && c.store_id).map(c => c.store_id));
 
@@ -7457,10 +7504,14 @@
         } else {
           let list = [...openSt];
           if (fltVal === 'manual') list = list.filter(s => manIds.includes(String(s.id)));
-          else if (fltVal === 'free_delivery') list = list.filter(s => Number(s.delivery_fee || 0) === 0 || Number(s.free_delivery_over || 0) > 0);
+          else if (fltVal === 'free_delivery') list = list.filter(s => Number(s.delivery_fee || 0) === 0 || s.first_order_free === true);
           else if (fltVal === 'high_rating') list = list.filter(s => Number(s.rating || 4.8) >= 4.7);
           matches = list.slice(0, limVal).map(s => s.name);
         }
+
+        const emptyHint = (typeVal === 'products' && fltVal === 'only_coupons' && !storeCouponIds.size)
+          ? 'Şu an dükkana özel aktif kupon yok. Kampanyalar → Kuponlar\'dan dükkan kuponu ekleyin veya "İndirimli Ürünler" seçin.'
+          : 'Bu filtreyle şu an eşleşen açık kayıt yok (Sarga\'da boş şerit otomatik gizlenir).';
 
         box.innerHTML =
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">' +
@@ -7469,12 +7520,13 @@
           '</div>' +
           (matches.length
             ? '<div class="chips">' + matches.slice(0, 6).map(n => '<span class="badge">' + esc(n) + '</span>').join('') + (matches.length > 6 ? '<span class="badge">+' + (matches.length - 6) + ' daha</span>' : '') + '</div>'
-            : '<div class="meta-line" style="margin:0;color:var(--amber);">Bu filtreyle şu an eşleşen kayıt yok (Sarga\'da boş şerit gizlenir).</div>');
+            : '<div class="meta-line" style="margin:0;color:var(--amber);">' + emptyHint + '</div>');
       }
 
       function updateHomeRailModalFields(typeVal, filterVal, selectedIds) {
         const fltSel = $('hrFilterSel'), manWrap = $('hrManualWrap');
         if (!fltSel || !manWrap) return;
+        const secVal = $('hrSectorSel')?.value || 'all';
         const opts = typeVal === 'products'
           ? [['only_coupons','Sadece Kuponlu Dükkan Ürünleri'],['discount_products','Sadece İndirimli / Fırsat Ürünleri'],['coupon_deals','Kuponlu & İndirimli (Birlikte)'],['all','Tüm Aktif Ürünler'],['manual','Elle Ürün Seç']]
           : [['free_delivery','Ücretsiz Teslimat Yapanlar'],['fast','En Hızlı Teslimat'],['high_rating','4.7+ Yüksek Puanlılar'],['all','Tüm Açık Dükkanlar'],['manual','Elle Dükkan Seç']];
@@ -7484,38 +7536,44 @@
           manWrap.style.display = 'none'; manWrap.innerHTML = '';
         } else {
           const selSet = new Set((selectedIds || []).map(String));
+          const secMatch = s => !s || secVal === 'all' || (secVal === 'restaurant' ? ['restaurant','bakery'].includes(String(s.store_type||'restaurant').toLowerCase()) : String(s.store_type||'restaurant').toLowerCase() === secVal);
           const pool = typeVal === 'products'
-            ? st.products.filter(p => !p.archived && p.show_on_storefront !== false).slice(0, 60)
-            : st.stores.filter(s => !isStoreSuspended(s));
+            ? st.products.filter(p => !p.archived && p.show_on_storefront !== false && secMatch(storeById(p.store_id || p.storeId))).slice(0, 60)
+            : st.stores.filter(s => !isStoreSuspended(s) && secMatch(s));
           manWrap.style.display = 'flex';
           manWrap.innerHTML =
-            '<label>Gösterilecek ' + (typeVal === 'products' ? 'Ürünleri' : 'Dükkanları') + ' İşaretleyin</label>' +
+            '<label>Gösterilecek ' + (typeVal === 'products' ? 'Ürünleri' : 'Dükkanları') + ' İşaretleyin (' + pool.length + ')</label>' +
             '<div class="mod-grid" style="max-height:190px;overflow-y:auto;">' +
-              pool.map(item => '<label class="mod-chk"><input type="checkbox" class="hr-man-chk" value="' + esc(item.id) + '"' + (selSet.has(String(item.id))?' checked':'') + ' /><span>' + esc(item.title || item.name) + '</span></label>').join('') +
+              (pool.length ? pool.map(item => {
+                const sub = typeVal === 'products' ? (' · ' + (storeById(item.store_id || item.storeId).name || '')) : '';
+                return '<label class="mod-chk"><input type="checkbox" class="hr-man-chk" value="' + esc(item.id) + '"' + (selSet.has(String(item.id))?' checked':'') + ' /><span>' + esc(item.title || item.name) + '<small style="color:var(--sub);">' + esc(sub) + '</small></span></label>';
+              }).join('') : '<div class="meta-line">Bu sektörde seçilebilecek kayıt yok.</div>') +
             '</div>';
         }
         updateHomeRailPreview();
       }
 
       function openHomeRailDrawer(editIdx) {
+        if (!Array.isArray(st.homeRails)) st.homeRails = [];
         const hasEdit = editIdx !== undefined && editIdx !== null && editIdx !== '' && st.homeRails[+editIdx];
         const r = hasEdit ? st.homeRails[+editIdx] : null;
         const curType = (r && r.type) || 'stores';
         const curFlt = (r && Array.isArray(r.ids) && r.ids.length) ? 'manual' : ((r && r.filter) || (curType === 'products' ? 'only_coupons' : 'free_delivery'));
         const curSec = (r && r.sector) || 'all';
+        const curCity = (r && r.city) || 'ALL';
         const curLim = Number((r && r.limit) || 10);
         openModal(
-          '<div class="modal-head"><div><h3 class="modal-title">' + (r ? 'Vitrin Şeridini Düzenle' : 'Yeni Vitrin Şeridi Oluştur') + '</h3><div class="meta-line">Kaydettiğinizde Sarga müşteri ana sayfasında anında yayınlanır.</div></div><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
+          '<div class="modal-head"><div><h3 class="modal-title">' + (r ? 'Koleksiyonu Düzenle' : 'Yeni Koleksiyon Oluştur') + '</h3><div class="meta-line">Kaydedince Supabase üzerinden Sarga ana sayfasına anında yayınlanır.</div></div><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
           '<div class="form-2">' +
             '<div class="field"><label>Başlık *</label><input id="hrTitleInp" value="' + esc(r ? r.title : '') + '" placeholder="Örn: Ücretsiz Teslimat / Kuponlu Yemekler" /></div>' +
-            '<div class="field"><label>Alt Başlık (Opsiyonel)</label><input id="hrSubInp" value="' + esc(r ? (r.subtitle || '') : '') + '" placeholder="Örn: Seçili restoranlarda" /></div>' +
+            '<div class="field"><label>Şehir Kapsamı</label><select id="hrCitySel"><option value="ALL"' + (curCity==='ALL'?' selected':'') + '>Tüm Şehirler</option>' + Object.keys(CITIES).map(c => '<option value="' + esc(c) + '"' + (curCity===c?' selected':'') + '>' + esc(c) + '</option>').join('') + '</select></div>' +
           '</div>' +
           '<div class="form-2">' +
             '<div class="field"><label>Kart Tipi</label><select id="hrTypeSel"><option value="stores"' + (curType==='stores'?' selected':'') + '>Kare Dükkan Kartları</option><option value="products"' + (curType==='products'?' selected':'') + '>Kare Ürün Kartları</option></select></div>' +
             '<div class="field"><label>İçerik Kaynağı</label><select id="hrFilterSel"></select></div>' +
           '</div>' +
           '<div class="form-2">' +
-            '<div class="field"><label>Sektör / Kategori Kapsamı</label><select id="hrSectorSel">' +
+            '<div class="field"><label>Sektör / Kategori</label><select id="hrSectorSel">' +
               [['all','Tüm Kategoriler (Karışık)'],['restaurant','Sadece Yemek & Fırın'],['market','Sadece Market'],['hardware','Sadece Nalbur'],['florist','Sadece Çiçekçi'],['other','Sadece Diğer']].map(([k, l]) =>
                 '<option value="' + k + '"' + (curSec===k?' selected':'') + '>' + l + '</option>'
               ).join('') +
@@ -9156,12 +9214,42 @@
           return;
         }
         if (el('#openAddHomeRailBtn')) { openHomeRailDrawer(); return; }
+        if (el('#verifyRailsSbBtn')) {
+          const client = await ensureSupabase();
+          if (!client || !navigator.onLine) { toast('Supabase bağlantısı yok'); return; }
+          const { data, error } = await client.from('sarga_config').select('key,value,updated_at').eq('key', 'home_rails').maybeSingle();
+          if (error) { st.homeRailsSyncTxt = 'Supabase Hata: ' + error.message; toast('Supabase okuma hatası: ' + error.message); render(); return; }
+          if (data && Array.isArray(data.value)) {
+            st.homeRails = data.value; saveJSON(K.HOME_RAILS, st.homeRails);
+            st.homeRailsSyncTxt = 'Supabase ✓ (' + data.value.length + ' kayıt)';
+            toast('Supabase doğrulandı: ' + data.value.length + ' koleksiyon kayıtlı');
+          } else {
+            await saveAndPublishHomeRails('Koleksiyonlar İlk Senkron', st.homeRails.length + ' şerit');
+            toast('Supabase\'de kayıt yoktu, mevcut liste gönderildi');
+          }
+          render(); return;
+        }
+        if (el('[data-preset-hrail]')) {
+          const k = el('[data-preset-hrail]').getAttribute('data-preset-hrail');
+          const presets = {
+            free_del: { id:'rail_free_'+Date.now(), title:'Ücretsiz Teslimat', type:'stores', sector:'all', city:'ALL', limit:10, filter:'free_delivery', ids:[], active:true },
+            only_cp:  { id:'rail_cp_'+Date.now(), title:'Kuponlu Ürünler', type:'products', sector:'all', city:'ALL', limit:10, filter:'only_coupons', ids:[], active:true },
+            deals:    { id:'rail_dl_'+Date.now(), title:'İndirimli Fırsatlar', type:'products', sector:'all', city:'ALL', limit:10, filter:'discount_products', ids:[], active:true }
+          };
+          if (presets[k]) {
+            if (!Array.isArray(st.homeRails)) st.homeRails = [];
+            st.homeRails.push(presets[k]);
+            await saveAndPublishHomeRails('Hazır Koleksiyon Eklendi', presets[k].title);
+            toast(presets[k].title + ' eklendi ve Supabase\'e yayınlandı');
+          }
+          return;
+        }
         if (el('[data-edit-hrail]')) { openHomeRailDrawer(+el('[data-edit-hrail]').getAttribute('data-edit-hrail')); return; }
         if (el('[data-mv-hrail]')) {
           const b = el('[data-mv-hrail]'), i = +b.getAttribute('data-mv-hrail'), j = i + Number(b.getAttribute('data-dir'));
           if (j >= 0 && j < st.homeRails.length) {
             [st.homeRails[i], st.homeRails[j]] = [st.homeRails[j], st.homeRails[i]];
-            saveJSON(K.HOME_RAILS, st.homeRails); bridgePublish('home_rails', st.homeRails); notifyAll(); render();
+            await saveAndPublishHomeRails('Koleksiyon Sırası', st.homeRails[j]?.title || '');
           }
           return;
         }
@@ -9169,15 +9257,15 @@
           const i = +el('[data-tog-hrail]').getAttribute('data-tog-hrail');
           if (st.homeRails[i]) {
             st.homeRails[i].active = st.homeRails[i].active === false;
-            saveJSON(K.HOME_RAILS, st.homeRails); bridgePublish('home_rails', st.homeRails); notifyAll(); render();
+            await saveAndPublishHomeRails('Koleksiyon Durumu', st.homeRails[i].title + ' → ' + (st.homeRails[i].active ? 'Yayında' : 'Gizli'));
           }
           return;
         }
         if (el('[data-del-hrail]')) {
           const i = +el('[data-del-hrail]').getAttribute('data-del-hrail'), r = st.homeRails[i];
           st.homeRails.splice(i, 1);
-          saveJSON(K.HOME_RAILS, st.homeRails); bridgePublish('home_rails', st.homeRails);
-          addAudit('Vitrin Şeridi Silindi', r?.title || ('#' + i)); notifyAll(); toast('Vitrin şeridi kaldırıldı'); render(); return;
+          await saveAndPublishHomeRails('Koleksiyon Silindi', r?.title || ('#' + i));
+          toast('Koleksiyon silindi ve Supabase güncellendi'); return;
         }
         if (el('#addColBtn')) { const t = ($('colTitleInp')?.value||'').trim(); if (!t) return; st.cms.collections = st.cms.collections || []; st.cms.collections.push({ id:'col_'+Date.now(), title:t, active:true }); saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); render(); return; }
         if (el('[data-mv-col]')) { const b = el('[data-mv-col]'), i = +b.getAttribute('data-mv-col'), j = i + Number(b.getAttribute('data-dir')); if (j >= 0 && j < st.cms.collections.length) { [st.cms.collections[i], st.cms.collections[j]] = [st.cms.collections[j], st.cms.collections[i]]; saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); render(); } return; }
@@ -11380,20 +11468,22 @@
           ensureSupabase().then(client => { if (client) client.from('stores').update({ is_featured:true }).eq('id', sid).catch(() => {}); });
           return;
         }
-        if (e.target.id === 'mSaveHomeRailBtn') {
+        const saveHrBtn = e.target.closest('#mSaveHomeRailBtn');
+        if (saveHrBtn) {
           const title = ($('hrTitleInp')?.value || '').trim();
-          if (!title) { toast('Şerit başlığı girin'); return; }
+          if (!title) { toast('Koleksiyon başlığı girin'); return; }
           const type = $('hrTypeSel')?.value || 'stores';
-          const flt = $('hrFilterSel')?.value || (type === 'products' ? 'coupon_deals' : 'free_delivery');
+          const flt = $('hrFilterSel')?.value || (type === 'products' ? 'only_coupons' : 'free_delivery');
           const ids = flt === 'manual' ? [...document.querySelectorAll('.hr-man-chk:checked')].map(c => c.value) : [];
           if (flt === 'manual' && !ids.length) { toast('En az 1 ' + (type === 'products' ? 'ürün' : 'dükkan') + ' seçin'); return; }
-          const editIdxStr = e.target.getAttribute('data-edit-hrail-idx');
+          if (!Array.isArray(st.homeRails)) st.homeRails = [];
+          const editIdxStr = saveHrBtn.getAttribute('data-edit-hrail-idx');
           const hasEdit = editIdxStr !== '' && editIdxStr !== null && st.homeRails[+editIdxStr];
           const rec = {
             id: hasEdit ? st.homeRails[+editIdxStr].id : ('rail_' + Date.now()),
             title,
-            subtitle: ($('hrSubInp')?.value || '').trim(),
             type,
+            city: $('hrCitySel')?.value || 'ALL',
             sector: $('hrSectorSel')?.value || 'all',
             limit: Math.max(2, Math.min(20, Number($('hrLimitInp')?.value || 10))),
             filter: flt === 'manual' ? 'all' : flt,
@@ -11402,10 +11492,10 @@
           };
           if (hasEdit) st.homeRails[+editIdxStr] = rec;
           else st.homeRails.push(rec);
-          saveJSON(K.HOME_RAILS, st.homeRails);
-          bridgePublish('home_rails', st.homeRails);
-          addAudit(hasEdit ? 'Vitrin Şeridi Güncellendi' : 'Yeni Vitrin Şeridi Yayınlandı', title);
-          notifyAll(); closeModal(); toast('Vitrin şeridi Sarga ana sayfasına yayınlandı'); render(); return;
+          closeModal();
+          const ok = await saveAndPublishHomeRails(hasEdit ? 'Koleksiyon Güncellendi' : 'Yeni Koleksiyon Yayınlandı', title);
+          if (ok) toast('Supabase\'e kaydedildi ve Sarga\'da yayınlandı: ' + title);
+          return;
         }
         if (e.target.id === 'mSaveSearchPinBtn') {
           const kw = ($('spKwInp')?.value || '').trim().toLowerCase(), sid = $('spPinStoreSel')?.value || '';
@@ -12217,7 +12307,11 @@
           updateHomeRailModalFields(e.target.value, '', []);
         } else if (e.target.id === 'hrFilterSel') {
           updateHomeRailModalFields($('hrTypeSel')?.value || 'stores', e.target.value, []);
-        } else if (e.target.id === 'hrSectorSel' || e.target.id === 'hrLimitInp' || e.target.classList.contains('hr-man-chk')) {
+        } else if (e.target.id === 'hrSectorSel') {
+          const curFlt = $('hrFilterSel')?.value || '';
+          if (curFlt === 'manual') updateHomeRailModalFields($('hrTypeSel')?.value || 'stores', 'manual', [...document.querySelectorAll('.hr-man-chk:checked')].map(c => c.value));
+          else updateHomeRailPreview();
+        } else if (e.target.id === 'hrCitySel' || e.target.id === 'hrLimitInp' || e.target.classList.contains('hr-man-chk')) {
           updateHomeRailPreview();
         } else if (e.target.id === 'bnTargetType') {
           updateBannerTargetField(e.target.value, '');
