@@ -1125,8 +1125,72 @@
       function pendingProfileStores() {
         return st.stores.filter(s => s.pending_profile_changes && typeof s.pending_profile_changes === 'object' && Object.keys(s.pending_profile_changes).length > 0);
       }
+      function isCourierApplicationRow(a) {
+        return !!(a && (a.store_type === 'courier_app' || a.type === 'courier_app'));
+      }
+      function parseCourierAppPayload(a) {
+        let meta = {};
+        const raw = String(a?.owner_email || a?.email || '').trim();
+        if (raw.startsWith('{')) {
+          try { meta = JSON.parse(raw) || {}; } catch {}
+        } else if (raw) {
+          meta.email = raw;
+        }
+        return {
+          name: a?.store_name || a?.name || 'Kurye Adayı',
+          phone: a?.phone || '',
+          city: a?.city || st.activeCity || 'Balkanabat',
+          vehicle: fmtVehicle(meta.vehicle || 'Motor'),
+          plate: String(meta.plate || '').toUpperCase(),
+          zone: meta.zone || 'Merkez (1–6. Kvartal)',
+          email: meta.email || '',
+          notes: meta.note || a?.note || ''
+        };
+      }
+      function mergeIncomingCourierApps(apps) {
+        if (!Array.isArray(apps)) return;
+        let changed = false;
+        apps.filter(isCourierApplicationRow).forEach(a => {
+          const aid = String(a.id);
+          const p = parseCourierAppPayload(a);
+          const existing = (st.candidates || []).find(cd => String(cd.appId || '') === aid || (cleanPh(cd.phone) && cleanPh(cd.phone) === cleanPh(p.phone) && cd.source === 'web'));
+          if (existing) {
+            if (!existing.appId) { existing.appId = aid; changed = true; }
+            if (a.status === 'rejected' && existing.stage !== 'Reddedildi' && existing.stage !== 'Aktif') { existing.stage = 'Reddedildi'; changed = true; }
+            return;
+          }
+          const stg = a.status === 'approved' ? 'Aktif' : (a.status === 'rejected' ? 'Reddedildi' : 'Başvurdu');
+          st.candidates.unshift({
+            id: 'cd_app_' + aid,
+            appId: aid,
+            source: 'web',
+            name: p.name,
+            phone: p.phone,
+            city: p.city,
+            vehicle: p.vehicle,
+            plate: p.plate,
+            zone: p.zone,
+            email: p.email,
+            notes: p.notes ? ('[Web Başvuru] ' + p.notes) : '[Web Başvuru]',
+            docs: {},
+            stage: stg,
+            ts: a.created_at ? new Date(a.created_at).getTime() : Date.now()
+          });
+          changed = true;
+        });
+        if (changed) saveJSON(K.CANDIDATES, st.candidates);
+      }
+      function genStrongPass(len) {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+        let out = '';
+        for (let i = 0; i < (len || 8); i++) out += chars[Math.floor(Math.random() * chars.length)];
+        return out;
+      }
+      function genCourierPin() {
+        return String(Math.floor(100000 + Math.random() * 900000));
+      }
       function pendingAppList() {
-        return st.apps.filter(a => !a.status || a.status === 'pending' || a.status === 'new');
+        return st.apps.filter(a => !isCourierApplicationRow(a) && (!a.status || a.status === 'pending' || a.status === 'new'));
       }
 
       function bridgePublish(key, val) {
@@ -1387,15 +1451,21 @@
         const client = await ensureSupabase();
         if (!client || !navigator.onLine || !cr) return;
         if (isDelete) { await client.from('couriers').delete().eq('id', cr.id).catch(() => {}); return; }
+        const fallbackPin = cleanPh(cr.phone || '').slice(-4) || '1234';
+        const pinVal = String(cr.loginPin || getCourierMeta(cr.id)?.loginPin || fallbackPin).trim();
         const row = {
           id:cr.id, store_id:null, courier_scope:'sarga', name:cr.name, phone:cr.phone||'',
           vehicle:fmtVehicle(cr.vehicle), plate:cr.plate||'', zone:cr.zone||'',
           city:cr.city||st.activeCity||'Balkanabat', max_packages:Number(cr.maxCap||3),
-          note:cr.equip||'Sarga Havuz', active:cr.active!==false
+          note:cr.equip||'Sarga Havuz', active:cr.active!==false,
+          approval_status:'approved', login_pin:pinVal
         };
         const r = await client.from('couriers').upsert([row]);
         if (r && r.error) {
-          await client.from('couriers').upsert([{ id:cr.id, name:cr.name, phone:cr.phone||'', vehicle:cr.vehicle||'Motor', active:cr.active!==false }]).catch(() => {});
+          const r2 = await client.from('couriers').upsert([{ id:cr.id, name:cr.name, phone:cr.phone||'', vehicle:cr.vehicle||'Motor', active:cr.active!==false, login_pin:pinVal }]);
+          if (r2 && r2.error) {
+            await client.from('couriers').upsert([{ id:cr.id, name:cr.name, phone:cr.phone||'', vehicle:cr.vehicle||'Motor', active:cr.active!==false }]).catch(() => {});
+          }
         }
       }
 
@@ -1479,7 +1549,7 @@
           else if (tbl === 'coupons') { const { data } = await client.from('coupons').select('*').order('id', { ascending:false }).limit(ld ? 100 : 300); if (data) st.coupons = data; }
           else if (tbl === 'payouts') { const { data } = await client.from('payouts').select('*').order('created_at', { ascending:false }).limit(ld ? 100 : 300); if (data) st.payouts = data; }
           else if (tbl === 'reviews') { const { data } = await client.from('reviews').select('*').order('created_at', { ascending:false }).limit(ld ? 60 : 200); if (data) st.reviews = data; }
-          else if (tbl === 'store_applications') { const { data } = await client.from('store_applications').select('*').order('created_at', { ascending:false }).limit(ld ? 40 : 100); if (data) st.apps = data; }
+          else if (tbl === 'store_applications') { const { data } = await client.from('store_applications').select('*').order('created_at', { ascending:false }).limit(ld ? 40 : 100); if (data) { st.apps = data; mergeIncomingCourierApps(data); } }
           else if (tbl === 'support_tickets') { const { data } = await client.from('support_tickets').select('*').order('created_at', { ascending:false }).limit(ld ? 60 : 180); if (data) st.tickets = data.filter(x => x.order_code !== 'HQ-AUDIT'); }
           else if (tbl === 'user_feedbacks') { const { data } = await client.from('user_feedbacks').select('*').order('created_at', { ascending:false }).limit(ld ? 30 : 100); if (data) st.feedbacks = data; }
           else if (tbl === 'store_campaign_joins') { const { data } = await client.from('store_campaign_joins').select('*').limit(ld ? 100 : 300); if (data) st.campaignJoins = data; }
@@ -1492,6 +1562,7 @@
                 id:c.id, name:c.name, phone:c.phone||'', vehicle:c.vehicle||'Motor',
                 plate:c.plate||'', zone:c.zone||'Merkez (1–6. Kvartal)', city:c.city||'Balkanabat',
                 lat:c.lat || null, lng:c.lng || null,
+                loginPin:c.login_pin || '',
                 maxCap:Number(c.max_packages||3), active:c.active!==false,
                 equip:c.note||'Sarga Havuz', lastMoveTs:c.updated_at ? new Date(c.updated_at).getTime() : Date.now()
               }));
@@ -1593,7 +1664,7 @@
             if (sR.data) st.stores = sR.data;
             if (pR.data) st.products = pR.data;
             if (oR.data) st.orders = oR.data;
-            if (aR.data) st.apps = aR.data;
+            if (aR.data) { st.apps = aR.data; mergeIncomingCourierApps(aR.data); }
             if (tR.data) st.tickets = tR.data.filter(x => x.order_code !== 'HQ-AUDIT');
             if (cR.data) st.coupons = cR.data;
             if (rR.data) st.reviews = rR.data;
@@ -1625,6 +1696,7 @@
                 id:c.id, name:c.name, phone:c.phone||'', vehicle:c.vehicle||'Motor',
                 plate:c.plate||'', zone:c.zone||'Merkez (1–6. Kvartal)', city:c.city||'Balkanabat',
                 lat:c.lat || null, lng:c.lng || null,
+                loginPin:c.login_pin || '',
                 maxCap:Number(c.max_packages||3), active:c.active!==false,
                 equip:c.note||'Sarga Havuz', lastMoveTs:c.updated_at ? new Date(c.updated_at).getTime() : Date.now()
               }));
@@ -3760,7 +3832,7 @@
                         (canHire ? '<button type="button" class="btn ok" data-hire-cand="' + esc(cd.id) + '">Tekrar Filoya Al</button>' : '') +
                         '<button type="button" class="hq-ghost-x" data-del-cand="' + esc(cd.id) + '" title="Kaydı Sil">' + ico('trash','ic-sm') + '</button>'
                       : '<button type="button" class="btn" data-edit-cand="' + esc(cd.id) + '">Belgeler (' + dCnt + '/4)</button>' +
-                        '<button type="button" class="btn ' + (canHire?'ok':'') + '" data-hire-cand="' + esc(cd.id) + '"' + (!canHire ? ' disabled title="Filoya almak için 4/4 belge tamamlanmalıdır" style="opacity:.48;cursor:not-allowed;"' : '') + '>' + ico('check','ic-sm') + ' Filoya Al</button>' +
+                        '<button type="button" class="btn ok" data-hire-cand="' + esc(cd.id) + '">' + ico('check','ic-sm') + ' Onayla &amp; PIN Ver</button>' +
                         '<details class="hq-dd"><summary class="hq-more-btn" title="İşlemler">⋯</summary><div class="hq-dd-panel">' +
                           '<button type="button" class="hq-dd-item danger" data-rej-cand="' + esc(cd.id) + '">Başvuruyu Reddet</button>' +
                           '<button type="button" class="hq-dd-item danger" data-del-cand="' + esc(cd.id) + '">Kaydı Sil</button>' +
@@ -4171,8 +4243,9 @@
           }
 
           if (appSub === 'apps') {
+            const storeOnlyApps = st.apps.filter(a => !isCourierApplicationRow(a));
             return '<div class="panel">' + subBar + appBar +
-              (st.apps.length ? st.apps.map(a => {
+              (storeOnlyApps.length ? storeOnlyApps.map(a => {
                 const isPend = !a.status || a.status === 'pending' || a.status === 'new';
                 const defType = SECTOR_DEFS[a.store_type || a.type] ? (a.store_type || a.type) : 'restaurant';
                 const ph = cleanPh(a.phone || '');
@@ -4185,7 +4258,7 @@
                   (isPend ? '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">' +
                     (ph.length >= 6 ? '<a class="btn" href="tel:' + esc(dialPh(a.phone)) + '">Ara</a>' : '') +
                     '<select id="appType_' + esc(a.id) + '" class="city-sel" style="height:32px;">' + Object.entries(SEC_LABELS).map(([k, l]) => '<option value="' + k + '"' + (defType===k?' selected':'') + '>' + l + '</option>').join('') + '</select>' +
-                    '<button type="button" class="btn ok" data-app-storeapp="' + esc(a.id) + '">' + ico('check','ic-sm') + ' Dükkan Aç</button>' +
+                    '<button type="button" class="btn ok" data-app-storeapp="' + esc(a.id) + '">' + ico('check','ic-sm') + ' Onayla &amp; Şifre Belirle</button>' +
                     '<button type="button" class="btn del" data-rej-storeapp="' + esc(a.id) + '">' + ico('x','ic-sm') + ' Reddet</button>' +
                   '</div>' : '') +
                 '</div>';
@@ -8029,12 +8102,77 @@
 
       function openNewStoreModal() {
         const defComm = getSectorDefaultComm('restaurant');
+        const initPass = genStrongPass(8);
         openModal(
           '<div class="modal-head"><h3 class="modal-title">Yeni Dükkan Ekle</h3><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
           '<div class="form-2"><div class="field"><label>İşletme Adı *</label><input id="nsName" placeholder="Balkanabat Pilav Evi" /></div><div class="field"><label>İşletme Türü (Sektör)</label><select id="nsType">' + Object.entries(SEC_LABELS).map(([k,l]) => '<option value="'+k+'">'+l+' (%' + getSectorDefaultComm(k) + ')</option>').join('') + '</select></div></div>' +
           '<div class="form-2"><div class="field"><label>Şehir</label><input id="nsCity" value="' + esc(st.activeCity === 'ALL' ? 'Balkanabat' : st.activeCity) + '" /></div><div class="field"><label>Telefon</label><input id="nsPhone" placeholder="+993 65 ..." /></div></div>' +
-          '<div class="form-2"><div class="field"><label>Sahip E-posta</label><input id="nsEmail" type="email" placeholder="dukan@sarga.tm" /></div><div class="field"><label>Komisyon Oranı (% — Sektör Şablonundan)</label><input id="nsComm" type="number" min="0" max="40" step="0.5" value="' + defComm + '" /></div></div>' +
+          '<div class="form-2"><div class="field"><label>Sahip E-posta (Giriş) *</label><input id="nsEmail" type="email" placeholder="dukan@sarga.tm" /></div><div class="field"><label>Komisyon Oranı (%)</label><input id="nsComm" type="number" min="0" max="40" step="0.5" value="' + defComm + '" /></div></div>' +
+          '<div class="field"><label>Dükkan Giriş Şifresi (en az 6 karakter) *</label><div style="display:flex;gap:6px;"><input id="nsPass" value="' + esc(initPass) + '" placeholder="En az 6 karakter" style="flex:1;" /><button type="button" class="btn" data-gen-pass-to="nsPass">Rastgele</button></div><div class="meta-line">İşletme sahibi bu e-posta ve şifre ile Dükkan paneline giriş yapacaktır.</div></div>' +
           '<div class="modal-foot"><button type="button" class="btn" data-close-modal="1">İptal</button><button type="button" class="btn pri" id="saveNewStoreBtn">Oluştur</button></div>'
+        );
+      }
+
+      function openApproveStoreAppModal(app, pickedType) {
+        const defType = SECTOR_DEFS[pickedType || app.store_type || app.type] ? (pickedType || app.store_type || app.type) : 'restaurant';
+        const defComm = getSectorDefaultComm(defType);
+        const initPass = genStrongPass(8);
+        openModal(
+          '<div class="modal-head"><div><h3 class="modal-title">Dükkan Başvurusunu Onayla &amp; Şifre Belirle</h3><div class="meta-line">Bilgileri kontrol edip dükkan paneli giriş şifresini belirleyin.</div></div><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
+          '<div class="form-2">' +
+            '<div class="field"><label>İşletme Adı *</label><input id="apStName" value="' + esc(app.store_name || app.name || '') + '" /></div>' +
+            '<div class="field"><label>Sektör *</label><select id="apStType">' + Object.entries(SEC_LABELS).map(([k,l]) => '<option value="' + k + '"' + (defType===k?' selected':'') + '>' + l + '</option>').join('') + '</select></div>' +
+          '</div>' +
+          '<div class="form-2">' +
+            '<div class="field"><label>Sahip E-posta (Giriş Hesabı) *</label><input id="apStEmail" type="email" value="' + esc(app.owner_email || app.email || '') + '" placeholder="dukan@mail.tm" /></div>' +
+            '<div class="field"><label>Telefon</label><input id="apStPhone" value="' + esc(app.phone || '') + '" /></div>' +
+          '</div>' +
+          '<div class="form-2">' +
+            '<div class="field"><label>Şehir</label><input id="apStCity" value="' + esc(app.city || st.activeCity || 'Balkanabat') + '" /></div>' +
+            '<div class="field"><label>Komisyon (%)</label><input id="apStComm" type="number" min="0" max="40" step="0.5" value="' + defComm + '" /></div>' +
+          '</div>' +
+          '<div class="field"><label>Adres / Not</label><input id="apStAddr" value="' + esc(app.address || app.note || '') + '" placeholder="Opsiyonel" /></div>' +
+          '<div class="field" style="padding:10px 12px;border-radius:11px;background:var(--soft);border:1px solid var(--border-hi);">' +
+            '<label>Dükkan Giriş Şifresi (en az 6 karakter) *</label>' +
+            '<div style="display:flex;gap:6px;"><input id="apStPass" value="' + esc(initPass) + '" placeholder="En az 6 karakter" style="flex:1;font-weight:700;" /><button type="button" class="btn" data-gen-pass-to="apStPass">Rastgele</button></div>' +
+            '<div class="meta-line">Onay sonrası dükkan kapalı olarak açılır; işletme bilgilerini ve ürünlerini girip onayınıza sunduktan sonra vitrine çıkar.</div>' +
+          '</div>' +
+          '<div class="modal-foot"><button type="button" class="btn" data-close-modal="1">Vazgeç</button><button type="button" class="btn ok" id="confirmApproveStoreAppBtn" data-app-id="' + esc(app.id) + '">' + ico('check','ic-sm') + ' Onayla &amp; Dükkanı Aç</button></div>'
+        );
+      }
+
+      function openApproveCourierModal(cd) {
+        const dCnt = countCourierDocs(cd);
+        const initPin = String(cd.loginPin || genCourierPin());
+        openModal(
+          '<div class="modal-head"><div><h3 class="modal-title">Kurye Başvurusunu Onayla &amp; PIN Belirle</h3><div class="meta-line">' + esc(cd.name) + ' · ' + esc(cd.phone || '—') + ' · Belge: ' + dCnt + '/4</div></div><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
+          '<div class="form-2">' +
+            '<div class="field"><label>Ad Soyad *</label><input id="apCrName" value="' + esc(cd.name || '') + '" /></div>' +
+            '<div class="field"><label>Telefon (Giriş Numarası) *</label><input id="apCrPhone" value="' + esc(cd.phone || '') + '" /></div>' +
+          '</div>' +
+          '<div class="form-3">' +
+            '<div class="field"><label>Şehir</label><select id="apCrCity">' + Object.keys(CITIES).map(c => '<option value="' + esc(c) + '"' + ((cd.city||'Balkanabat')===c?' selected':'') + '>' + esc(c) + '</option>').join('') + '</select></div>' +
+            '<div class="field"><label>Araç</label><select id="apCrVeh">' + ['Motor','Araba','Bisiklet','Yaya'].map(v => '<option value="' + v + '"' + (fmtVehicle(cd.vehicle)===v?' selected':'') + '>' + v + '</option>').join('') + '</select></div>' +
+            '<div class="field"><label>Plaka</label><input id="apCrPlate" value="' + esc(cd.plate || '') + '" /></div>' +
+          '</div>' +
+          '<div class="field" style="padding:10px 12px;border-radius:11px;background:var(--soft);border:1px solid var(--border-hi);">' +
+            '<label>Kurye Giriş PIN / Şifresi (4–12 karakter) *</label>' +
+            '<div style="display:flex;gap:6px;"><input id="apCrPin" value="' + esc(initPin) + '" maxlength="12" placeholder="Örn: 482910" style="flex:1;font-weight:700;letter-spacing:2px;" /><button type="button" class="btn" data-gen-pin-to="apCrPin">Rastgele PIN</button></div>' +
+            '<div class="meta-line">Kurye bu telefon numarası ve PIN ile Kurye paneline giriş yapacaktır.</div>' +
+          '</div>' +
+          '<div class="modal-foot"><button type="button" class="btn" data-close-modal="1">Vazgeç</button><button type="button" class="btn ok" id="confirmApproveCourierBtn" data-cand-id="' + esc(cd.id) + '">' + ico('check','ic-sm') + ' Onayla &amp; Filoya Al</button></div>'
+        );
+      }
+
+      function openAdminOwnPassModal() {
+        openModal(
+          '<div class="modal-head"><div><h3 class="modal-title">Admin Giriş Şifresini Değiştir</h3><div class="meta-line">' + esc(st.user?.email || '') + '</div></div><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
+          '<div class="field"><label>Mevcut Şifre *</label><input id="admCurPass" type="password" placeholder="Mevcut şifreniz" /></div>' +
+          '<div class="form-2">' +
+            '<div class="field"><label>Yeni Şifre (en az 6 karakter) *</label><input id="admNewPass" type="password" placeholder="Yeni güçlü şifre" /></div>' +
+            '<div class="field"><label>Yeni Şifre (Tekrar) *</label><input id="admNewPass2" type="password" placeholder="Tekrar girin" /></div>' +
+          '</div>' +
+          '<div class="modal-foot"><button type="button" class="btn" data-close-modal="1">İptal</button><button type="button" class="btn pri" id="saveAdminOwnPassBtn">Şifreyi Güncelle</button></div>'
         );
       }
 
@@ -8067,6 +8205,7 @@
             '<div class="field"><label>Sahip E-posta (Giriş Hesabı)</label><input id="smEmailInp" value="' + esc(s.owner_email || '') + '" placeholder="dukan@sarga.tm" /></div>' +
             '<div class="field"><label>Telefon</label><input id="smPhoneInp" value="' + esc(s.phone || '') + '" placeholder="+993 65 ..." /></div>' +
           '</div>' +
+          '<div class="field"><label>Dükkan Giriş Şifresi ' + (s.owner_password ? '<span class="badge ok">Tanımlı</span>' : '<span class="badge warn">Belirlenmemiş</span>') + ' (Değiştirmek için yeni şifre yazın)</label><div style="display:flex;gap:6px;"><input id="smPassInp" value="" placeholder="' + (s.owner_password ? 'Değiştirmek için yeni şifre (min 6)' : 'İlk giriş şifresini belirleyin (min 6)') + '" style="flex:1;" /><button type="button" class="btn" data-gen-pass-to="smPassInp">Rastgele</button></div></div>' +
           '<details class="hq-acc" style="margin-bottom:0;">' +
             '<summary><span>Özel Modül İzinleri</span><span class="badge blue">' + activeModCnt + ' / ' + MODULE_DEFS.length + ' açık</span></summary>' +
             '<div class="hq-acc-body">' +
@@ -8346,7 +8485,7 @@
               ? '<div class="field"><label>Maks. Aynı Anda Paket</label><input id="ncMaxCap" type="number" min="1" max="8" value="' + Number((rec && rec.maxCap) || 3) + '" /></div>'
               : '<div class="field"><label>Durum (Otomatik)</label><input value="' + (countCourierDocs(meta) >= 4 ? 'Onaya Hazır (4/4 Belge)' : ('Belge Bekliyor (' + countCourierDocs(meta) + '/4)')) + '" disabled /></div>') +
           '</div>' +
-          (!isCandidate ? '<div class="form-2"><div class="field"><label>Zimmet / Ekipman</label><input id="ncEquip" value="' + esc((rec && rec.equip) || meta.equip || '') + '" placeholder="Örn: Termal Çanta #04, POS #02" /></div><div class="field" style="justify-content:flex-end;"><label class="mod-chk" style="height:36px;"><input type="checkbox" id="ncZoneLock"' + (rec && rec.zoneLocked ? ' checked' : '') + ' /><span>Sadece bu bölgeye kilitle</span></label></div></div>' : '') +
+          (!isCandidate ? '<div class="form-2"><div class="field"><label>Zimmet / Ekipman</label><input id="ncEquip" value="' + esc((rec && rec.equip) || meta.equip || '') + '" placeholder="Örn: Termal Çanta #04, POS #02" /></div><div class="field"><label>Kurye Giriş PIN / Şifresi (4–12 karakter)</label><div style="display:flex;gap:6px;"><input id="ncPin" maxlength="12" value="' + esc((rec && rec.loginPin) || meta.loginPin || '') + '" placeholder="Boşsa telefonun son 4 hanesi" style="flex:1;" /><button type="button" class="btn" data-gen-pin-to="ncPin">Rastgele</button></div></div></div><div class="field" style="margin-top:-2px;"><label class="mod-chk" style="height:34px;"><input type="checkbox" id="ncZoneLock"' + (rec && rec.zoneLocked ? ' checked' : '') + ' /><span>Sadece bu bölgeye kilitle</span></label></div>' : '') +
           '<div style="border:1px solid var(--border-hi);border-radius:12px;padding:11px;background:var(--soft);display:flex;flex-direction:column;gap:8px;">' +
             '<b style="font-size:12px;">Belgeler & Kimlik Kaydı</b>' +
             '<div class="form-2">' +
@@ -8477,6 +8616,7 @@
         const pendingTotal = st.products.filter(p => p.show_on_storefront === false && !p.archived).length + pendingProfileStores().length + pendingAppList().length;
         const openTixBadge = st.tickets.filter(x => x.status !== 'resolved').length;
         const pendStCrBadge = (st.storeCouriers || []).filter(c => getStoreCourierApprovalState(c) === 'pending').length;
+        const pendCrAppsBadge = (st.candidates || []).filter(cd => { const ds = getCandDerivedStage(cd); return ds !== 'hired' && ds !== 'rejected' && ds !== 'removed'; }).length;
         const isCol = document.body.classList.contains('side-collapsed');
         const colSvg = isCol
           ? '<svg class="ic ic-sm" viewBox="0 0 24 24"><polyline points="13 17 18 12 13 7"/><polyline points="6 17 11 12 6 7"/></svg>'
@@ -8487,7 +8627,7 @@
         const views = { overview:renderOverview, orders:renderOrders, stores:renderStores, customers:renderCustomers, fleet:renderFleet, finance:renderFinance, marketing:renderMarketing, cms:renderCms, bi:renderBI, ops:renderOps };
         const slaDelayedCnt = getSlaDelayedOrders().length;
         const radAlertCnt = st.telemetry.filter(x => !x.resolved).length + (st.anomalies || []).length;
-        const bellTotal = slaDelayedCnt + radAlertCnt + pendingTotal + pendStCrBadge;
+        const bellTotal = slaDelayedCnt + radAlertCnt + pendingTotal + pendStCrBadge + pendCrAppsBadge;
         const isCityPaused = st.activeCity !== 'ALL' && st.pausedCities.includes(st.activeCity);
 
         $('root').innerHTML =
@@ -8528,6 +8668,7 @@
                       (radAlertCnt ? '<button type="button" class="hq-dd-item danger" id="topTelemetryBtn"><span>Radar & Telemetri Alarmı</span><b>' + radAlertCnt + '</b></button>' : '') +
                       (pendingTotal ? '<button type="button" class="hq-dd-item" data-nav="stores" data-ssub="' + (pendingProfileStores().length ? 'profiles' : (pendingAppList().length ? 'apps' : 'approval')) + '"><span>Bekleyen Dükkan / Ürün Onayı</span><b>' + pendingTotal + '</b></button>' : '') +
                       (pendStCrBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="store_cr"><span>Dükkan Özel Kurye Onayı</span><b>' + pendStCrBadge + '</b></button>' : '') +
+                      (pendCrAppsBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="candidates"><span>Bekleyen Kurye Başvurusu</span><b>' + pendCrAppsBadge + '</b></button>' : '') +
                       (!bellTotal ? '<div style="padding:10px;font-size:12px;color:var(--sub);text-align:center;">Acil bildirim veya bekleyen onay yok.</div>' : '') +
                     '</div>' +
                   '</details>' +
@@ -8538,6 +8679,7 @@
                       '<button type="button" class="hq-dd-item" id="themeBtn"><span>' + (st.dark ? 'Açık Temaya Geç' : 'Koyu Temaya Geç') + '</span>' + ico(st.dark?'sun':'moon','ic-sm') + '</button>' +
                       '<div style="padding:4px 6px;"><select class="city-sel" id="hqLangSel" style="width:100%;height:30px;"><option value="tr"'+(st.lang==='tr'?' selected':'')+'>Türkçe (TR)</option><option value="ru"'+(st.lang==='ru'?' selected':'')+'>Русский (RU)</option><option value="tk"'+(st.lang==='tk'?' selected':'')+'>Türkmençe (TK)</option></select></div>' +
                       '<button type="button" class="hq-dd-item" id="refBtn"><span>Verileri Yenile</span>' + ico('refresh','ic-sm') + '</button>' +
+                      '<button type="button" class="hq-dd-item" id="adminChangeOwnPassBtn"><span>Şifremi Değiştir</span>' + ico('lock','ic-sm') + '</button>' +
                       '<button type="button" class="hq-dd-item" id="togLowDataBtn"><span>Hafif Veri Modu (Düşük Hız)</span><span class="badge ' + (st.lowDataMode?'ok':'') + '">' + (st.lowDataMode?'Açık':'Kapalı') + '</span></button>' +
                       '<div class="hq-dd-sep"></div>' +
                       '<div class="hq-dd-lbl">Şehir Kontrolü</div>' +
@@ -10048,21 +10190,11 @@
         if (el('[data-app-storeapp]')) {
           const aid = el('[data-app-storeapp]').getAttribute('data-app-storeapp');
           const app = st.apps.find(a => String(a.id) === String(aid)); if (!app) return;
-          const stType = $('appType_' + aid)?.value || 'restaurant';
-          const nm = app.store_name || app.name || 'Yeni Mağaza';
-          const newSid = nm.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 18) + '_' + Math.floor(10 + Math.random() * 89);
-          const newRow = { id:newSid, name:nm, store_type:stType, city:app.city||st.activeCity||'Balkanabat', phone:app.phone||'', owner_email:app.email||app.owner_email||'', address:app.address||'', is_open:false, commission_rate:getSectorDefaultComm(stType) };
-          app.status = 'approved';
-          st.stores.unshift(newRow);
-          saveDbCache(); addAudit('Başvuru Onaylandı', nm + ' (' + SEC_LABELS[stType] + ')'); toast('Mağaza oluşturuldu: ' + nm); render();
-          ensureSupabase().then(async client => {
-            if (!client) return;
-            const r = await client.from('stores').insert([newRow]);
-            if (r && r.error) await client.from('stores').insert([{ id:newSid, name:nm, store_type:stType, city:newRow.city, phone:newRow.phone, is_open:false, commission_rate:5 }]).catch(() => {});
-            await client.from('store_applications').update({ status:'approved' }).eq('id', app.id).catch(() => {});
-          });
+          const stType = $('appType_' + aid)?.value || app.store_type || 'restaurant';
+          openApproveStoreAppModal(app, stType);
           return;
         }
+        if (el('#adminChangeOwnPassBtn')) { openAdminOwnPassModal(); return; }
         if (el('[data-rej-storeapp]')) {
           const aid = el('[data-rej-storeapp]').getAttribute('data-rej-storeapp');
           const app = st.apps.find(a => String(a.id) === String(aid)); if (!app) return;
@@ -10629,30 +10761,12 @@
           const cd = st.candidates.find(x => String(x.id) === String(id));
           if (!cd) return;
           if (getCandDerivedStage(cd) === 'hired') { toast('Bu kişi zaten aktif filoda'); return; }
-          if (countCourierDocs(cd) < 4) {
-            toast('Filoya almak için önce 4/4 belgeyi eksiksiz tamamlayın');
-            openNewCourierModal(true, cd.id);
-            return;
-          }
           const existing = st.couriers.find(c => cleanPh(c.phone) && cleanPh(c.phone) === cleanPh(cd.phone));
           if (existing) {
             toast('Bu telefon numarası zaten aktif filoda kayıtlı: ' + existing.name);
             return;
           }
-          cd.stage = 'Aktif'; cd.removedAt = 0; cd.rejectReason = '';
-          const newId = 'cr_' + Date.now();
-          const createdCr = { id:newId, name:cd.name, phone:cd.phone||'', vehicle:fmtVehicle(cd.vehicle), plate:cd.plate||'', city:cd.city||'Balkanabat', zone:cd.zone||'Merkez (1–6. Kvartal)', maxCap:3, active:true, equip:'Yeni Katılım', lastMoveTs:Date.now() };
-          st.couriers.unshift(createdCr);
-          st.courierMeta[newId] = { plate:cd.plate||'', equip:'Yeni Katılım', idNo:cd.idNo||'', licenseNo:cd.licenseNo||'', docs:cd.docs||{}, emergContact:cd.emergContact||'', notes:cd.notes||'', zoneLocked:false };
-          cd.hiredCourierId = newId;
-          saveJSON(K.COURIERS, st.couriers);
-          saveJSON('sarga_hq_cr_meta_v5', st.courierMeta);
-          saveJSON(K.CANDIDATES, st.candidates);
-          addAudit('Aday Filoya Alındı', cd.name + ' (' + fmtVehicle(cd.vehicle) + ')');
-          toast(cd.name + ' aktif Sarga filosuna eklendi'); render();
-          bridgePublish('courier_candidates', st.candidates);
-          bridgePublish('courier_meta', st.courierMeta);
-          syncPlatformCourierToDb(createdCr, false);
+          openApproveCourierModal(cd);
           return;
         }
         if (el('[data-rej-cand]')) {
@@ -10662,6 +10776,9 @@
           openPromptModal('Başvuruyu Reddet — ' + cd.name, 'Red Nedeni (Opsiyonel)', 'Belgeler yetersiz', 'Kısa neden...', rsn => {
             cd.stage = 'Reddedildi'; cd.rejectReason = rsn;
             saveJSON(K.CANDIDATES, st.candidates); bridgePublish('courier_candidates', st.candidates);
+            if (cd.appId) {
+              ensureSupabase().then(client => { if (client) client.from('store_applications').update({ status:'rejected' }).eq('id', cd.appId).catch(() => {}); });
+            }
             addAudit('Kurye Başvurusu Reddedildi', cd.name + ' (' + rsn + ')');
             toast('Başvuru reddedildi'); render();
           }); return;
@@ -11991,11 +12108,136 @@
           ensureSupabase().then(client => safeUpdateStore(client, sid, { is_open:!nextSusp, suspended:nextSusp, suspend_reason:nextSusp ? reason : '' }, { is_open:!nextSusp }));
           return;
         }
+        const genPassBtn = e.target.closest('[data-gen-pass-to]');
+        if (genPassBtn) {
+          const tid = genPassBtn.getAttribute('data-gen-pass-to');
+          if ($(tid)) $(tid).value = genStrongPass(8);
+          return;
+        }
+        const genPinBtn = e.target.closest('[data-gen-pin-to]');
+        if (genPinBtn) {
+          const tid = genPinBtn.getAttribute('data-gen-pin-to');
+          if ($(tid)) $(tid).value = genCourierPin();
+          return;
+        }
+        const copyCredBtn = e.target.closest('[data-copy-cred]');
+        if (copyCredBtn) {
+          const txt = copyCredBtn.getAttribute('data-copy-cred') || '';
+          navigator.clipboard?.writeText(txt).then(() => toast('Giriş bilgileri kopyalandı'));
+          return;
+        }
+        if (e.target.id === 'saveAdminOwnPassBtn') {
+          const curP = ($('admCurPass')?.value || '').trim();
+          const newP = ($('admNewPass')?.value || '').trim();
+          const newP2 = ($('admNewPass2')?.value || '').trim();
+          if (!curP || !newP || !newP2) { toast('Tüm şifre alanlarını doldurun'); return; }
+          if (newP.length < 6) { toast('Yeni şifre en az 6 karakter olmalıdır'); return; }
+          if (newP !== newP2) { toast('Yeni şifre ve tekrar alanı eşleşmiyor'); return; }
+          const acc = st.accounts.find(a => a.email.toLowerCase() === String(st.user?.email || '').toLowerCase());
+          if (acc) {
+            if (String(acc.pass || '') !== curP) { toast('Mevcut şifreniz hatalı'); return; }
+            acc.pass = newP;
+            saveJSON(K.ACCOUNTS, st.accounts);
+            bridgePublish('admin_accounts', st.accounts);
+          }
+          const client = await ensureSupabase();
+          if (client && navigator.onLine) {
+            try { await client.auth.updateUser({ password: newP }); } catch {}
+          }
+          addAudit('Admin Şifresi Değiştirildi', st.user?.email || '');
+          closeModal(); toast('Admin giriş şifreniz güncellendi'); return;
+        }
+        if (e.target.id === 'confirmApproveStoreAppBtn') {
+          const aid = e.target.getAttribute('data-app-id');
+          const app = st.apps.find(a => String(a.id) === String(aid)); if (!app) return;
+          const nm = ($('apStName')?.value || '').trim();
+          const stType = $('apStType')?.value || 'restaurant';
+          const em = ($('apStEmail')?.value || '').trim().toLowerCase();
+          const ph = ($('apStPhone')?.value || '').trim();
+          const city = ($('apStCity')?.value || '').trim() || st.activeCity || 'Balkanabat';
+          const comm = Math.max(0, Number($('apStComm')?.value || getSectorDefaultComm(stType)));
+          const addr = ($('apStAddr')?.value || '').trim();
+          const pw = ($('apStPass')?.value || '').trim();
+          if (!nm || !em) { toast('İşletme adı ve e-posta zorunludur'); return; }
+          if (pw.length < 6) { toast('Dükkan giriş şifresi en az 6 karakter olmalıdır'); return; }
+          const newSid = nm.toLowerCase().replace(/[^a-z0-9]/g, '_').slice(0, 18) + '_' + Math.floor(10 + Math.random() * 89);
+          const newRow = { id:newSid, name:nm, store_type:stType, city, phone:ph, owner_email:em, owner_password:pw, address:addr, is_open:false, commission_rate:comm };
+          const client = await ensureSupabase();
+          if (client && navigator.onLine) {
+            const r = await client.from('stores').insert([newRow]);
+            if (r && r.error) {
+              const r2 = await client.from('stores').insert([{ id:newSid, name:nm, store_type:stType, city, phone:ph, owner_email:em, owner_password:pw, is_open:false, commission_rate:comm }]);
+              if (r2 && r2.error) { toast('Dükkan oluşturulamadı: ' + r2.error.message); return; }
+            }
+            await client.from('store_applications').update({ status:'approved' }).eq('id', app.id).catch(() => {});
+          }
+          app.status = 'approved';
+          st.stores.unshift(newRow);
+          saveDbCache(); addAudit('Başvuru Onaylandı', nm + ' (' + SEC_LABELS[stType] + ') · ' + em);
+          const credText = 'Sarga Dükkan Giriş Bilgileriniz\nMağaza: ' + nm + '\nE-posta: ' + em + '\nŞifre: ' + pw;
+          openModal(
+            '<div class="modal-head"><h3 class="modal-title">Dükkan Onaylandı ✓</h3><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
+            '<div style="padding:12px;border-radius:12px;background:var(--soft);border:1px solid var(--border-hi);font-size:13px;line-height:1.6;">' +
+              '<div><b>Mağaza:</b> ' + esc(nm) + '</div>' +
+              '<div><b>Giriş E-postası:</b> ' + esc(em) + '</div>' +
+              '<div><b>Giriş Şifresi:</b> <code style="font-size:14px;font-weight:800;">' + esc(pw) + '</code></div>' +
+            '</div>' +
+            '<div class="meta-line">Bu bilgileri işletme sahibine iletin. Giriş yaptıktan sonra detaylarını ve ürünlerini ekleyip onayınıza gönderecektir.</div>' +
+            '<div class="modal-foot"><button type="button" class="btn" data-copy-cred="' + esc(credText) + '">Bilgileri Kopyala</button><button type="button" class="btn pri" data-close-modal="1">Tamam</button></div>'
+          );
+          render();
+          return;
+        }
+        if (e.target.id === 'confirmApproveCourierBtn') {
+          const cid = e.target.getAttribute('data-cand-id');
+          const cd = st.candidates.find(x => String(x.id) === String(cid)); if (!cd) return;
+          const nm = ($('apCrName')?.value || '').trim();
+          const ph = ($('apCrPhone')?.value || '').trim();
+          const city = $('apCrCity')?.value || cd.city || 'Balkanabat';
+          const veh = $('apCrVeh')?.value || fmtVehicle(cd.vehicle);
+          const plate = ($('apCrPlate')?.value || '').trim().toUpperCase();
+          const pin = ($('apCrPin')?.value || '').trim();
+          if (!nm || cleanPh(ph).length < 6) { toast('Ad soyad ve geçerli telefon zorunludur'); return; }
+          if (pin.length < 4 || pin.length > 12) { toast('Kurye PIN kodu 4 ile 12 karakter arasında olmalıdır'); return; }
+          cd.name = nm; cd.phone = ph; cd.city = city; cd.vehicle = veh; cd.plate = plate; cd.loginPin = pin;
+          cd.stage = 'Aktif'; cd.removedAt = 0; cd.rejectReason = '';
+          const newId = 'cr_' + Date.now();
+          const createdCr = { id:newId, name:nm, phone:ph, vehicle:veh, plate, city, zone:cd.zone||'Merkez (1–6. Kvartal)', maxCap:3, active:true, loginPin:pin, equip:'Yeni Katılım', lastMoveTs:Date.now() };
+          st.couriers.unshift(createdCr);
+          st.courierMeta[newId] = { plate, equip:'Yeni Katılım', loginPin:pin, idNo:cd.idNo||'', licenseNo:cd.licenseNo||'', docs:cd.docs||{}, emergContact:cd.emergContact||'', notes:cd.notes||'', zoneLocked:false };
+          cd.hiredCourierId = newId;
+          saveJSON(K.COURIERS, st.couriers);
+          saveJSON('sarga_hq_cr_meta_v5', st.courierMeta);
+          saveJSON(K.CANDIDATES, st.candidates);
+          bridgePublish('courier_candidates', st.candidates);
+          bridgePublish('courier_meta', st.courierMeta);
+          await syncPlatformCourierToDb(createdCr, false);
+          if (cd.appId) {
+            const client = await ensureSupabase();
+            if (client) await client.from('store_applications').update({ status:'approved' }).eq('id', cd.appId).catch(() => {});
+          }
+          addAudit('Kurye Onaylandı & Filoya Alındı', nm + ' (' + veh + ')');
+          const credText = 'Sarga Kurye Giriş Bilgileriniz\nKurye: ' + nm + '\nTelefon: ' + ph + '\nGiriş PIN: ' + pin;
+          openModal(
+            '<div class="modal-head"><h3 class="modal-title">Kurye Onaylandı ✓</h3><button type="button" class="btn" data-close-modal="1">' + ico('x','ic-sm') + '</button></div>' +
+            '<div style="padding:12px;border-radius:12px;background:var(--soft);border:1px solid var(--border-hi);font-size:13px;line-height:1.6;">' +
+              '<div><b>Kurye:</b> ' + esc(nm) + '</div>' +
+              '<div><b>Telefon:</b> ' + esc(ph) + '</div>' +
+              '<div><b>Giriş PIN:</b> <code style="font-size:15px;font-weight:800;letter-spacing:2px;">' + esc(pin) + '</code></div>' +
+            '</div>' +
+            '<div class="meta-line">Kurye bu telefon numarası ve PIN kodu ile Kurye paneline hemen giriş yapabilir.</div>' +
+            '<div class="modal-foot"><button type="button" class="btn" data-copy-cred="' + esc(credText) + '">Bilgileri Kopyala</button><button type="button" class="btn pri" data-close-modal="1">Tamam</button></div>'
+          );
+          render();
+          return;
+        }
         const saveStMgr = e.target.closest('[data-save-st-mgr]');
         if (saveStMgr) {
           const sid = saveStMgr.getAttribute('data-save-st-mgr'), s = storeById(sid); if (!s) return;
           const newName = ($('smNameInp')?.value || s.name || '').trim();
           if (!newName) { toast('İşletme adı boş olamaz'); return; }
+          const newPass = ($('smPassInp')?.value || '').trim();
+          if (newPass && newPass.length < 6) { toast('Dükkan giriş şifresi en az 6 karakter olmalıdır'); return; }
           const newType = $('smTypeSel')?.value || 'restaurant';
           const defs = (SECTOR_DEFS[newType] || SECTOR_DEFS.restaurant).defaults;
           const customMods = {};
@@ -12015,31 +12257,38 @@
             commission_rate: commChanged ? oldComm : reqComm,
             payout_cycle: $('smPayoutSel')?.value || 'weekly',
             is_featured: $('smFeatSel')?.value === '1',
-            owner_email: ($('smEmailInp')?.value || '').trim(),
+            owner_email: ($('smEmailInp')?.value || '').trim().toLowerCase(),
             phone: ($('smPhoneInp')?.value || '').trim(),
             admin_modules: customMods
           };
+          if (newPass) fullPatch.owner_password = newPass;
           Object.assign(s, fullPatch);
           saveDbCache();
           if (commChanged) {
             queueStoreCommApprovals([{ sid, oldRate: oldComm, newRate: reqComm }], 'Yönetici tarafından mağaza komisyon oranı güncellendi');
           }
-          addAudit('Dükkan Yönetimi Güncellendi', s.name + ' · ' + SEC_LABELS[newType] + (commChanged ? (' · Komisyon Onayı Gönderildi (%' + oldComm + ' → %' + reqComm + ')') : (' · %' + fullPatch.commission_rate)));
-          notifyAll(); closeModal(); toast(commChanged ? ('Ayarlar kaydedildi · Yeni komisyon (%' + reqComm + ') dükkan onayına gönderildi') : 'Dükkan ayarları kaydedildi ve panele yansıtıldı'); render();
-          ensureSupabase().then(client => safeUpdateStore(client, sid, fullPatch, { name:fullPatch.name, hours:fullPatch.hours, store_type:fullPatch.store_type, city:fullPatch.city, commission_rate:fullPatch.commission_rate, is_featured:fullPatch.is_featured, phone:fullPatch.phone }));
+          addAudit('Dükkan Yönetimi Güncellendi', s.name + ' · ' + SEC_LABELS[newType] + (newPass ? ' · Giriş şifresi güncellendi' : '') + (commChanged ? (' · Komisyon Onayı Gönderildi (%' + oldComm + ' → %' + reqComm + ')') : (' · %' + fullPatch.commission_rate)));
+          notifyAll(); closeModal(); toast(newPass ? 'Dükkan ayarları ve yeni giriş şifresi kaydedildi' : (commChanged ? ('Ayarlar kaydedildi · Yeni komisyon (%' + reqComm + ') dükkan onayına gönderildi') : 'Dükkan ayarları kaydedildi ve panele yansıtıldı')); render();
+          const fbPatch = { name:fullPatch.name, hours:fullPatch.hours, store_type:fullPatch.store_type, city:fullPatch.city, commission_rate:fullPatch.commission_rate, is_featured:fullPatch.is_featured, phone:fullPatch.phone, owner_email:fullPatch.owner_email };
+          if (newPass) fbPatch.owner_password = newPass;
+          ensureSupabase().then(client => safeUpdateStore(client, sid, fullPatch, fbPatch));
           return;
         }
         if (e.target.id === 'saveNewStoreBtn') {
-          const nm = $('nsName').value.trim(); if (!nm) return;
+          const nm = $('nsName').value.trim(); if (!nm) { toast('İşletme adı zorunludur'); return; }
+          const em = ($('nsEmail')?.value||'').trim().toLowerCase();
+          const pw = ($('nsPass')?.value||'').trim();
+          if (!em) { toast('Sahip e-posta adresi zorunludur'); return; }
+          if (pw.length < 6) { toast('Dükkan giriş şifresi en az 6 karakter olmalıdır'); return; }
           const sid = nm.toLowerCase().replace(/[^a-z0-9]/g,'_') + '_' + Math.floor(10+Math.random()*89);
-          const row = { id:sid, name:nm, store_type:$('nsType').value, city:$('nsCity').value.trim()||'Balkanabat', phone:$('nsPhone').value.trim(), owner_email:($('nsEmail')?.value||'').trim(), is_open:false, commission_rate:Number($('nsComm')?.value||5) };
+          const row = { id:sid, name:nm, store_type:$('nsType').value, city:$('nsCity').value.trim()||'Balkanabat', phone:$('nsPhone').value.trim(), owner_email:em, owner_password:pw, is_open:false, commission_rate:Number($('nsComm')?.value||5) };
           st.stores.unshift(row); saveDbCache();
-          addAudit('Yeni Dükkan Eklendi', nm + ' (' + SEC_LABELS[row.store_type] + ')');
-          closeModal(); toast('Dükkan oluşturuldu (' + SEC_LABELS[row.store_type] + ')'); render();
+          addAudit('Yeni Dükkan Eklendi', nm + ' (' + SEC_LABELS[row.store_type] + ') · ' + em);
+          closeModal(); toast('Dükkan oluşturuldu (' + em + ')'); render();
           ensureSupabase().then(async client => {
             if (!client) return;
             const r = await client.from('stores').insert([row]);
-            if (r && r.error) await client.from('stores').insert([{ id:sid, name:nm, store_type:row.store_type, city:row.city, phone:row.phone, is_open:false, commission_rate:row.commission_rate }]).catch(() => {});
+            if (r && r.error) await client.from('stores').insert([{ id:sid, name:nm, store_type:row.store_type, city:row.city, phone:row.phone, owner_email:em, owner_password:pw, is_open:false, commission_rate:row.commission_rate }]).catch(() => {});
           });
           return;
         }
@@ -12222,10 +12471,13 @@
             reg: !!$('ncDocReg')?.checked,
             contract: !!$('ncDocCtr')?.checked
           };
+          const pinVal = ($('ncPin')?.value || '').trim();
+          if (!isCand && pinVal && (pinVal.length < 4 || pinVal.length > 12)) { toast('Kurye PIN kodu 4 ile 12 karakter arasında olmalıdır'); return; }
           const metaObj = {
             plate, zone, city,
             maxCap: isCand ? 3 : Math.max(1, Math.min(8, Number($('ncMaxCap')?.value || 3))),
             equip: ($('ncEquip')?.value || '').trim(),
+            loginPin: pinVal,
             idNo: ($('ncIdNo')?.value || '').trim(),
             licenseNo: ($('ncLicNo')?.value || '').trim(),
             docs,
@@ -12254,7 +12506,7 @@
             if (editId) {
               const c = st.couriers.find(x => String(x.id) === String(editId));
               if (c) {
-                Object.assign(c, { name:nm, phone:ph, city, vehicle, plate, zone, maxCap, equip:metaObj.equip || 'Sarga Havuz', zoneLocked:metaObj.zoneLocked });
+                Object.assign(c, { name:nm, phone:ph, city, vehicle, plate, zone, maxCap, loginPin:pinVal || c.loginPin || '', equip:metaObj.equip || 'Sarga Havuz', zoneLocked:metaObj.zoneLocked });
                 st.courierMeta[String(c.id)] = metaObj;
                 targetCr = c;
                 saveJSON(K.COURIERS, st.couriers);
@@ -12263,7 +12515,7 @@
               }
             } else {
               const newId = 'cr_' + Date.now();
-              const newCr = { id:newId, name:nm, phone:ph, city, vehicle, plate, zone, maxCap, active:true, equip:metaObj.equip || 'Sarga Havuz', zoneLocked:metaObj.zoneLocked, lastMoveTs:Date.now() };
+              const newCr = { id:newId, name:nm, phone:ph, city, vehicle, plate, zone, maxCap, loginPin:pinVal || cleanPh(ph).slice(-4) || genCourierPin(), active:true, equip:metaObj.equip || 'Sarga Havuz', zoneLocked:metaObj.zoneLocked, lastMoveTs:Date.now() };
               st.couriers.unshift(newCr);
               st.courierMeta[newId] = metaObj;
               targetCr = newCr;
