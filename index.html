@@ -1531,10 +1531,57 @@
         if (Array.isArray(c.legalAcceptances) && c.legalAcceptances.length) st.legalAcceptances = c.legalAcceptances;
       }
 
+      let bgRenderPending = false;
+      let bgRenderTimer = null;
+      let isPointerSelecting = false;
+      let lastDdOpenTs = 0;
+
+      function isUserBusyUi() {
+        if (isPointerSelecting) return true;
+        if (document.querySelector('details.hq-dd[open]')) return true;
+        if ($('modalOv')?.classList.contains('open')) return true;
+        try {
+          const sel = window.getSelection && window.getSelection();
+          if (sel && String(sel.toString() || '').trim().length > 0) return true;
+        } catch {}
+        const ae = document.activeElement;
+        if (ae && $('root')?.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
+        return false;
+      }
+
+      function renderBg() {
+        if (isUserBusyUi()) {
+          bgRenderPending = true;
+          return;
+        }
+        bgRenderPending = false;
+        render();
+      }
+
+      function flushPendingBgRender() {
+        if (!bgRenderPending) return;
+        clearTimeout(bgRenderTimer);
+        bgRenderTimer = setTimeout(() => {
+          if (bgRenderPending && !isUserBusyUi()) {
+            bgRenderPending = false;
+            render();
+          }
+        }, 500);
+      }
+
+      document.addEventListener('pointerdown', () => { isPointerSelecting = true; }, { passive: true });
+      ['pointerup', 'pointercancel'].forEach(ev => document.addEventListener(ev, () => {
+        isPointerSelecting = false;
+        flushPendingBgRender();
+      }, { passive: true }));
+      document.addEventListener('selectionchange', () => {
+        if (bgRenderPending && !isUserBusyUi()) flushPendingBgRender();
+      });
+
       const rtDebTimers = {};
       function scheduleTableReload(tbl) {
         clearTimeout(rtDebTimers[tbl]);
-        rtDebTimers[tbl] = setTimeout(() => loadTable(tbl), st.lowDataMode ? 3500 : 800);
+        rtDebTimers[tbl] = setTimeout(() => loadTable(tbl), st.lowDataMode ? 3500 : 1200);
       }
 
       async function loadTable(tbl) {
@@ -1573,7 +1620,7 @@
             const { data } = await client.from('abandoned_carts').select('*').order('created_at', { ascending:false }).limit(80);
             if (Array.isArray(data)) { st.abandonedCarts = data; saveJSON(K.ABANDONED, data); }
           }
-          saveDbCache(); render();
+          saveDbCache(); renderBg();
         } catch {}
       }
 
@@ -1599,16 +1646,16 @@
               if (!row || !row.key || st.finDemoActive) return;
               if (row.key === 'live_chats' && Array.isArray(row.value)) {
                 st.liveChats = row.value; saveJSON(K.LIVE_CHATS, st.liveChats);
-                if (!document.activeElement || document.activeElement.id !== 'liveChatInp') render();
+                if (!document.activeElement || document.activeElement.id !== 'liveChatInp') renderBg();
               } else if (row.key === 'chat_cfg' && row.value && typeof row.value === 'object') {
-                st.chatCfg = { store:true, courier:true, customer:false, ...row.value }; saveJSON('sarga_hq_chat_cfg_v5', st.chatCfg); render();
+                st.chatCfg = { store:true, courier:true, customer:false, ...row.value }; saveJSON('sarga_hq_chat_cfg_v5', st.chatCfg); renderBg();
               } else if (row.key === 'comm_approvals' && row.value && typeof row.value === 'object') {
-                st.commApprovals = { ...st.commApprovals, ...row.value }; saveJSON(K.COMM_APPROVALS, st.commApprovals); render();
+                st.commApprovals = { ...st.commApprovals, ...row.value }; saveJSON(K.COMM_APPROVALS, st.commApprovals); renderBg();
               } else if (row.key === 'coupon_meta' && row.value && typeof row.value === 'object') {
-                st.couponMeta = { ...st.couponMeta, ...row.value }; saveJSON('sarga_hq_cp_meta_v5', st.couponMeta); render();
+                st.couponMeta = { ...st.couponMeta, ...row.value }; saveJSON('sarga_hq_cp_meta_v5', st.couponMeta); renderBg();
               } else if (row.key === 'home_rails' && Array.isArray(row.value)) {
                 st.homeRails = row.value; saveJSON(K.HOME_RAILS, st.homeRails);
-                if (!$('modalOv')?.classList.contains('open')) render();
+                if (!$('modalOv')?.classList.contains('open')) renderBg();
               } else if (row.key === 'courier_telemetry' && row.value && typeof row.value === 'object') {
                 st.courierTelemetry = row.value;
               } else if (row.key === 'portal_telemetry_live' && Array.isArray(row.value)) {
@@ -1632,8 +1679,8 @@
         });
       }
 
-      async function loadAll() {
-        if (st.finDemoActive) { render(); return; }
+      async function loadAll(isBackground) {
+        if (st.finDemoActive) { (isBackground ? renderBg : render)(); return; }
         const client = await ensureSupabase();
         const safeQ = p => Promise.resolve(p).catch(() => ({ data: null }));
         if (client && navigator.onLine) {
@@ -1872,12 +1919,12 @@
             expireFeaturedPackages();
             runAnomalyRadar();
             await runAutoDispatch(true);
-            render();
+            (isBackground ? renderBg : render)();
             return;
           } catch {}
         }
         hydrateFromCache();
-        render();
+        (isBackground ? renderBg : render)();
       }
 
       async function runAutomatedGuards(client) {
@@ -7437,6 +7484,7 @@
       function closeModal() {
         $('modalOv').classList.remove('open');
         $('modalOv').classList.remove('drawer');
+        flushPendingBgRender();
       }
 
       function updateBannerTargetField(tType, curVal) {
@@ -11226,7 +11274,12 @@
         if (!dd || !dd.matches || !dd.matches('details.hq-dd')) return;
         const panel = dd.querySelector('.hq-dd-panel');
         if (!panel) return;
-        if (!dd.open) { panel.style.position = ''; panel.style.top = ''; panel.style.left = ''; panel.style.right = ''; return; }
+        if (!dd.open) {
+          panel.style.position = ''; panel.style.top = ''; panel.style.left = ''; panel.style.right = '';
+          flushPendingBgRender();
+          return;
+        }
+        lastDdOpenTs = Date.now();
         const sum = dd.querySelector('summary');
         if (!sum) return;
         const r = sum.getBoundingClientRect();
@@ -11240,6 +11293,7 @@
         panel.style.top = Math.round(openUp ? (r.top - 6 - ph) : (r.bottom + 6)) + 'px';
       }, true);
       window.addEventListener('scroll', e => {
+        if (Date.now() - lastDdOpenTs < 350) return;
         if (e.target && e.target.closest && e.target.closest('.hq-dd-panel')) return;
         document.querySelectorAll('details.hq-dd[open]').forEach(d => d.removeAttribute('open'));
       }, true);
@@ -12597,7 +12651,7 @@
         if (!st.user || (ev && ev.data && ev.data.from === 'hq_v4')) return;
         if ($('modalOv')?.classList.contains('open')) return;
         clearTimeout(bcReloadTm);
-        bcReloadTm = setTimeout(() => loadAll(), 1500);
+        bcReloadTm = setTimeout(() => loadAll(true), 1500);
       };
       setInterval(() => {
         if (!st.user) return;
@@ -12616,7 +12670,7 @@
         st, K, CITIES, ROLES, SEC_LABELS, ST_LABELS, $, esc, cleanPh, fmt, fmtDate, toast, ico,
         saveJSON, loadJSON, bridgePublish, ensureSupabase, addAudit, notifyAll, openModal, closeModal,
         openPrintDoc, downloadCsv, cityStores, cityOrders, activeDistricts, storeById, orderTs,
-        getStoreLiveState, isStoreSuspended, getEffectiveStoreCommRate, buildCustomers, render, loadAll, loadTable
+        getStoreLiveState, isStoreSuspended, getEffectiveStoreCommRate, buildCustomers, render, renderBg, loadAll, loadTable
       };
 
       render();

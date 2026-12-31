@@ -470,7 +470,7 @@
     if (fired) {
       H.saveJSON(PK.PREORDERS, pState.preorders);
       H.toast(fired + ' ileri tarihli ön sipariş mutfak ve kurye ekranına düşürüldü');
-      H.render();
+      (H.renderBg || H.render)();
     }
   }
 
@@ -1661,7 +1661,7 @@
     const H = getCtx();
     if (!H || !ev.detail) return;
     const { key, value } = ev.detail;
-    if (key === 'checkout_errors' && value) { pState.checkoutErrors = value; H.render(); }
+    if (key === 'checkout_errors' && value) { pState.checkoutErrors = value; (H.renderBg || H.render)(); }
     else if (key === 'slow_queries' && Array.isArray(value)) { pState.slowQueries = value; H.saveJSON(PK.SLOW_Q, value); }
     else if (key === 'courier_telemetry' && value && typeof value === 'object') { H.st.courierTelemetry = value; }
     else if (key === 'portal_telemetry_live' && Array.isArray(value)) {
@@ -1673,7 +1673,7 @@
         if (pState.smsEsc && pState.smsEsc.onCriticalErr) {
           triggerSmsEscalation(H, 'critical_err', 'Portal Hatası (' + fresh[0].portal + '): ' + fresh[0].msg);
         }
-        H.render();
+        (H.renderBg || H.render)();
       }
     }
   });
