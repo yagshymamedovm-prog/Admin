@@ -603,6 +603,11 @@
     .modal-title{font-size:16.5px;font-weight:750;letter-spacing:-.02em}
     .toast{border-radius:12px;padding:11px 18px;font-size:12.5px;font-weight:650;background:#0f172a;box-shadow:var(--sh-lg)}
     body.dark .toast{background:#f8fafc;color:#0f172a}
+    .pay-tbl th,.pay-tbl td{padding:9px 9px;vertical-align:middle}
+    .pay-tbl th{white-space:nowrap}
+    .pay-tbl .pay-act-row{display:inline-flex;align-items:center;gap:5px;flex-wrap:nowrap;justify-content:flex-end}
+    .pay-tbl .pay-act-row .btn{height:30px;padding:0 9px;font-size:11.5px;border-radius:8px;white-space:nowrap}
+    .pay-tbl .pay-net-col{display:inline-flex;flex-direction:column;align-items:flex-start;gap:2px;white-space:nowrap}
   </style>
 </head>
 <body>
@@ -895,6 +900,8 @@
         zoneFitPending: false,
         zoneMapBearing: 0,
         zoneMapStyle: 'street',
+        mapCacheMeta: loadJSON('sarga_hq_map_cache_v1', null),
+        mapDlActive: false,
         expenses: loadJSON(K.EXPENSES, []),
         pricing: loadJSON(K.PRICING, { surgeMult:1.0, vatRate:15, commissionSplitPct:50, cashbackFood:2, cashbackMarket:1, refReward:15, refMinOrder:40, storeCancelFee:0, storeCancelFeeFrom:0, roadClosures:[] }),
         cms: loadJSON(K.CMS, {
@@ -1176,6 +1183,140 @@
       function validCoord(lat, lng) {
         const la = Number(lat), ln = Number(lng);
         return Number.isFinite(la) && Number.isFinite(ln) && Math.abs(la) <= 90 && Math.abs(ln) <= 180 && (la !== 0 || ln !== 0);
+      }
+
+      const ADMIN_TILE_CACHE = 'sarga-admin-map-tiles-v1';
+
+      function createCachedTileLayer(urlTpl, opts) {
+        if (!window.L) return null;
+        if (typeof window.caches === 'undefined') return window.L.tileLayer(urlTpl, opts);
+        const CachedLayer = window.L.TileLayer.extend({
+          createTile: function (coords, done) {
+            const tile = document.createElement('img');
+            tile.alt = '';
+            tile.setAttribute('role', 'presentation');
+            tile.crossOrigin = 'anonymous';
+            const url = this.getTileUrl(coords);
+            const fallbackNet = () => {
+              tile.onload = () => done(null, tile);
+              tile.onerror = () => done(null, tile);
+              tile.src = url;
+            };
+            window.caches.open(ADMIN_TILE_CACHE).then(cache =>
+              cache.match(url).then(hit => {
+                if (hit) {
+                  return hit.blob().then(blob => {
+                    const objUrl = URL.createObjectURL(blob);
+                    tile.onload = () => { URL.revokeObjectURL(objUrl); done(null, tile); };
+                    tile.onerror = () => { URL.revokeObjectURL(objUrl); fallbackNet(); };
+                    tile.src = objUrl;
+                  });
+                }
+                return fetch(url).then(res => {
+                  if (res && res.ok) {
+                    const clone = res.clone();
+                    cache.put(url, clone).catch(() => {});
+                    return res.blob().then(blob => {
+                      const objUrl = URL.createObjectURL(blob);
+                      tile.onload = () => { URL.revokeObjectURL(objUrl); done(null, tile); };
+                      tile.onerror = () => { URL.revokeObjectURL(objUrl); fallbackNet(); };
+                      tile.src = objUrl;
+                    });
+                  }
+                  fallbackNet();
+                }).catch(fallbackNet);
+              })
+            ).catch(fallbackNet);
+            return tile;
+          }
+        });
+        return new CachedLayer(urlTpl, opts);
+      }
+
+      async function downloadAdminOfflineMapTiles(styleMode) {
+        if (!navigator.onLine) { toast('Harita indirmek için internet bağlantısı gereklidir'); return; }
+        if (typeof window.caches === 'undefined') { toast('Tarayıcı önbellek API\'si bu adreste desteklenmiyor (HTTPS gereklidir)'); return; }
+        if (st.mapDlActive) { toast('Harita indirme zaten devam ediyor...'); return; }
+        st.mapDlActive = true;
+        const city = st.activeCity === 'ALL' ? (Object.keys(CITIES)[0] || 'Balkanabat') : st.activeCity;
+        const isSat = styleMode === 'sat';
+        const setProgressUi = pct => {
+          document.querySelectorAll('[data-dl-admin-map]').forEach(b => {
+            b.disabled = true;
+            b.textContent = 'İndiriliyor %' + pct + '...';
+          });
+        };
+        setProgressUi(0);
+        toast(city + ' çevrimdışı haritası indiriliyor...');
+        try {
+          const cache = await window.caches.open(ADMIN_TILE_CACHE);
+          const dists = activeDistricts();
+          const lats = dists.map(d => Number(d.lat)).filter(Number.isFinite);
+          const lngs = dists.map(d => Number(d.lng)).filter(Number.isFinite);
+          const minLat = lats.length ? Math.min(...lats) : 39.49;
+          const maxLat = lats.length ? Math.max(...lats) : 39.53;
+          const minLng = lngs.length ? Math.min(...lngs) : 54.34;
+          const maxLng = lngs.length ? Math.max(...lngs) : 54.40;
+          const toTile = (lat, lng, z) => {
+            const n = Math.pow(2, z);
+            const x = Math.floor(((lng + 180) / 360) * n);
+            const r = lat * Math.PI / 180;
+            const y = Math.floor((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * n);
+            return [x, y];
+          };
+          const urlSet = new Set();
+          [[12, 0.025, 0.030], [13, 0.025, 0.030], [14, 0.022, 0.028], [15, 0.010, 0.012]].forEach(([z, pLat, pLng]) => {
+            const [x1, y1] = toTile(maxLat + pLat, minLng - pLng, z);
+            const [x2, y2] = toTile(minLat - pLat, maxLng + pLng, z);
+            const xLo = Math.min(x1, x2), xHi = Math.max(x1, x2), yLo = Math.min(y1, y2), yHi = Math.max(y1, y2);
+            for (let x = xLo; x <= xHi; x++) {
+              for (let y = yLo; y <= yHi; y++) {
+                urlSet.add(isSat
+                  ? ('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + y + '/' + x)
+                  : ('https://tile.openstreetmap.org/' + z + '/' + x + '/' + y + '.png'));
+              }
+            }
+          });
+          const urls = [...urlSet];
+          let ok = 0, done = 0;
+          const batchSize = 8;
+          for (let i = 0; i < urls.length; i += batchSize) {
+            const chunk = urls.slice(i, i + batchSize);
+            await Promise.all(chunk.map(u =>
+              cache.match(u).then(hit => {
+                if (hit) { ok++; done++; return null; }
+                return fetch(u).then(res => {
+                  done++;
+                  if (res && res.ok) { ok++; return cache.put(u, res); }
+                }).catch(() => { done++; });
+              })
+            ));
+            setProgressUi(Math.min(99, Math.round((done / Math.max(1, urls.length)) * 100)));
+          }
+          st.mapCacheMeta = { city, count: ok, date: new Date().toLocaleDateString('tr-TR'), style: isSat ? 'sat' : 'street' };
+          saveJSON('sarga_hq_map_cache_v1', st.mapCacheMeta);
+          toast(city + ' haritası indirildi (' + ok + ' karo) — çevrimdışı hazır');
+        } catch (err) {
+          toast('Harita indirilemedi: ' + (err?.message || 'Bağlantı hatası'));
+        } finally {
+          st.mapDlActive = false;
+          document.querySelectorAll('[data-dl-admin-map]').forEach(b => {
+            b.disabled = false;
+            b.textContent = st.mapCacheMeta ? ('Harita Hazır (' + st.mapCacheMeta.count + ')') : 'Haritayı İndir';
+          });
+        }
+      }
+
+      async function clearAdminOfflineMapCache() {
+        try {
+          if (typeof window.caches !== 'undefined') await window.caches.delete(ADMIN_TILE_CACHE);
+          st.mapCacheMeta = null;
+          localStorage.removeItem('sarga_hq_map_cache_v1');
+          toast('İndirilen harita önbelleği temizlendi');
+          render();
+        } catch {
+          toast('Önbellek temizlenemedi');
+        }
       }
 
       function cleanupInactiveMaps() {
@@ -2772,6 +2913,7 @@
                 '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
                   (unassignedCnt || slaCnt ? '<span class="badge danger">Atanmamış: ' + unassignedCnt + (slaCnt ? (' · SLA ' + slaCnt) : '') + '</span>' : '') +
                   (st.lowDataMode ? '<span class="badge ok">Hafif Mod</span>' : '') +
+                  '<button type="button" class="btn ' + (st.mapCacheMeta ? 'ok' : '') + '" style="height:29px;font-size:11.5px;" data-dl-admin-map="street"' + (st.mapDlActive ? ' disabled' : '') + '>' + ico('dl','ic-sm') + ' ' + (st.mapDlActive ? 'İndiriliyor...' : (st.mapCacheMeta ? ('Harita Hazır (' + st.mapCacheMeta.count + ')') : 'Haritayı İndir')) + '</button>' +
                 '</div>' +
               '</div>' +
               ((ml.stores || ml.bi) ? '<div class="ord-flt-bot">' +
@@ -3127,7 +3269,7 @@
           }).setView([savedView ? savedView.lat : center.lat, savedView ? savedView.lng : center.lng], savedView ? savedView.zoom : 13);
 
           const url = st.dark ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png' : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
-          window.L.tileLayer(url, { maxZoom: st.lowDataMode ? 16 : 18, updateWhenIdle: true, keepBuffer: st.lowDataMode ? 1 : 2, attribution: '© OSM' }).addTo(dispatchMap);
+          createCachedTileLayer(url, { maxZoom: st.lowDataMode ? 16 : 18, updateWhenIdle: true, keepBuffer: st.lowDataMode ? 1 : 2, attribution: '© OSM' }).addTo(dispatchMap);
           dispatchOverlayLayer = window.L.layerGroup().addTo(dispatchMap);
 
           dispatchMap.on('moveend', () => {
@@ -3761,7 +3903,7 @@
           const tileUrl = st.zoneMapStyle === 'sat'
             ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'
             : (st.dark ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png' : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png');
-          window.L.tileLayer(tileUrl, { maxZoom: st.lowDataMode ? 17 : 19, updateWhenIdle: true, keepBuffer: st.lowDataMode ? 1 : 2, attribution: st.zoneMapStyle === 'sat' ? '© Esri' : '© OSM' }).addTo(fleetZoneMap);
+          createCachedTileLayer(tileUrl, { maxZoom: st.lowDataMode ? 17 : 19, updateWhenIdle: true, keepBuffer: st.lowDataMode ? 1 : 2, attribution: st.zoneMapStyle === 'sat' ? '© Esri' : '© OSM' }).addTo(fleetZoneMap);
 
           fleetZoneMap.on('moveend', () => {
             if (!fleetZoneMap) return;
@@ -4080,6 +4222,7 @@
                       '<button type="button" class="disp-pill' + (st.zoneMapStyle!=='sat'?' active':'') + '" style="height:25px;padding:0 9px;font-size:11px;" data-zmap-style="street">Sokak</button>' +
                       '<button type="button" class="disp-pill' + (st.zoneMapStyle==='sat'?' active':'') + '" style="height:25px;padding:0 9px;font-size:11px;" data-zmap-style="sat">Uydu</button>' +
                     '</div>' +
+                    '<button type="button" class="btn ' + (st.mapCacheMeta ? 'ok' : '') + '" style="height:27px;padding:0 8px;font-size:11px;" data-dl-admin-map="' + (st.zoneMapStyle==='sat'?'sat':'street') + '" title="Aktif şehrin haritasını çevrimdışı indir"' + (st.mapDlActive ? ' disabled' : '') + '>' + ico('dl','ic-sm') + ' ' + (st.mapDlActive ? 'İndiriliyor...' : (st.mapCacheMeta ? 'Hazır' : 'İndir')) + '</button>' +
                   '</div>' +
                 '</div>' +
                 (st.zoneDrawActive && !isLocked ? '<div style="padding:7px 10px;border-radius:9px;background:var(--amber-soft);color:var(--amber);font-size:12px;font-weight:650;margin-bottom:8px;">' + (st.zoneDrawCorner ? '1. köşe işaretlendi — fareyi sürükleyip karşı köşeye tıklayın.' : 'Haritada bölgenin 1. köşesine tıklayın.') + '</div>' : '') +
@@ -4252,33 +4395,33 @@
                   '</tbody></table></div>' +
                 '</div>'
               : '') +
-            '<div class="tbl-wrap" style="margin-bottom:14px;"><table><thead><tr><th>Kurye</th><th>Teslimat</th><th>Hakediş</th><th>Elindeki Nakit</th><th>Avans</th><th>Kesinti</th><th>Net Bakiye</th><th>Özel Kod (1 Kullanımlık)</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
+            '<div class="tbl-wrap" style="margin-bottom:14px;"><table class="pay-tbl"><thead><tr><th>Kurye</th><th>Teslimat</th><th>Hakediş</th><th>Elindeki Nakit</th><th>Avans</th><th>Kesinti</th><th>Net Bakiye</th><th>Özel Kod</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
             (rows.length ? rows.map(r => {
               const isCollect = r.net < -0.01, isPay = r.net > 0.01;
               const expMin = r.activeCode && r.activeCode.expiresAt ? Math.max(1, Math.round((Number(r.activeCode.expiresAt) - Date.now()) / 60000)) : 0;
               return '<tr>' +
-                '<td><b>' + esc(r.c.name) + '</b>' + (r.pendingReq ? ' <span class="badge warn">Talep</span>' : '') + '<div class="meta-line">' + esc([fmtVehicle(r.c.vehicle), r.c.phone || ''].filter(Boolean).join(' · ')) + '</div></td>' +
-                '<td><b>' + r.cnt + '</b><div class="meta-line">' + r.cashCnt + ' nakit · ' + r.cardCnt + ' kart</div></td>' +
-                '<td><b>' + fmt(r.earned) + '</b></td>' +
-                '<td style="color:' + (r.cashHeld?'var(--amber)':'var(--muted)') + ';font-weight:' + (r.cashHeld?'700':'450') + ';">' + fmt(r.cashHeld) + (r.zeroAt ? '<div class="meta-line">Sıfırlama: ' + fmtHm(r.zeroAt) + '</div>' : '') + '</td>' +
-                '<td><input type="number" min="0" value="' + r.adv + '" data-cr-adv="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:64px;padding:4px 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
-                '<td><input type="number" min="0" value="' + r.pen + '" data-cr-pen="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:64px;padding:4px 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
-                '<td>' + (isCollect
-                  ? '<span class="badge ok">Sarga Alacağı</span> <b style="color:var(--fresh);margin-left:3px;">' + fmt(Math.abs(r.net)) + '</b>'
+                '<td style="white-space:nowrap;"><b>' + esc(r.c.name) + '</b>' + (r.pendingReq ? ' <span class="badge warn">Talep</span>' : '') + '<div class="meta-line" style="white-space:nowrap;">' + esc([fmtVehicle(r.c.vehicle), r.c.phone || ''].filter(Boolean).join(' · ')) + '</div></td>' +
+                '<td style="white-space:nowrap;"><b>' + r.cnt + '</b><div class="meta-line" style="white-space:nowrap;">' + r.cashCnt + ' nakit · ' + r.cardCnt + ' kart</div></td>' +
+                '<td style="white-space:nowrap;"><b>' + fmt(r.earned) + '</b></td>' +
+                '<td style="white-space:nowrap;color:' + (r.cashHeld?'var(--amber)':'var(--muted)') + ';font-weight:' + (r.cashHeld?'700':'450') + ';">' + fmt(r.cashHeld) + (r.zeroAt ? '<div class="meta-line" style="white-space:nowrap;">Sıfırlama: ' + fmtHm(r.zeroAt) + '</div>' : '') + '</td>' +
+                '<td><input type="number" min="0" value="' + r.adv + '" data-cr-adv="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:56px;height:30px;padding:0 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
+                '<td><input type="number" min="0" value="' + r.pen + '" data-cr-pen="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:56px;height:30px;padding:0 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
+                '<td><div class="pay-net-col">' + (isCollect
+                  ? '<span class="badge ok">Sarga Alacağı</span><b style="color:var(--fresh);font-size:13px;">' + fmt(Math.abs(r.net)) + '</b>'
                   : (isPay
-                    ? '<span class="badge blue">Kuryeye Ödenecek</span> <b style="color:var(--blue);margin-left:3px;">' + fmt(r.net) + '</b>'
+                    ? '<span class="badge blue">Kuryeye Ödenecek</span><b style="color:var(--blue);font-size:13px;">' + fmt(r.net) + '</b>'
                     : '<span class="badge ok">Kapalı · 0 m.</span>')) +
-                  (r.paid && r.receipt ? '<div class="meta-line">' + esc(r.receipt) + '</div>' : '') + '</td>' +
-                '<td>' + (r.activeCode
-                  ? '<span class="badge ok" style="font-family:monospace;font-size:12.5px;letter-spacing:.08em;">' + esc(r.activeCode.code) + '</span><div class="meta-line">~' + expMin + ' dk · Sadece bu kurye</div>'
+                  (r.paid && r.receipt ? '<div class="meta-line">' + esc(r.receipt) + '</div>' : '') + '</div></td>' +
+                '<td style="white-space:nowrap;">' + (r.activeCode
+                  ? '<span class="badge ok" style="font-family:monospace;font-size:12px;letter-spacing:.07em;">' + esc(r.activeCode.code) + '</span><div class="meta-line">~' + expMin + ' dk · 1 kullanımlık</div>'
                   : '<span class="meta-line">—</span>') + '</td>' +
-                '<td style="text-align:right;"><div style="display:inline-flex;gap:5px;flex-wrap:wrap;justify-content:flex-end;">' +
+                '<td style="text-align:right;white-space:nowrap;"><div class="pay-act-row">' +
                   '<button type="button" class="btn blue" data-gen-cr-code="' + esc(r.cid) + '">' + (r.activeCode ? 'Yeni Kod' : 'Kod Üret') + '</button>' +
                   '<button type="button" class="btn" data-cr-paydet="' + esc(r.c.id) + '">Detay</button>' +
                   (r.paid ? '<span class="badge ok">Kapatıldı ✓</span>'
                     : (isCollect
-                      ? '<button type="button" class="btn ok" data-cr-pay-open="' + esc(r.c.id) + '">Tahsil Et & Sıfırla</button>'
-                      : (isPay ? '<button type="button" class="btn blue" data-cr-pay-open="' + esc(r.c.id) + '">Öde & Sıfırla</button>'
+                      ? '<button type="button" class="btn ok" data-cr-pay-open="' + esc(r.c.id) + '">Tahsil Et</button>'
+                      : (isPay ? '<button type="button" class="btn pri" data-cr-pay-open="' + esc(r.c.id) + '">Öde</button>'
                         : (r.cashHeld > 0 ? '<button type="button" class="btn ok" data-direct-settle-cr="' + esc(r.cid) + '">Sıfırla</button>' : '')))) +
                 '</div></td></tr>';
             }).join('') : '<tr><td colspan="9" class="empty">Bu filtrede kurye bulunamadı.</td></tr>') +
@@ -9246,6 +9389,8 @@
                       '<button type="button" class="hq-dd-item" id="refBtn"><span>Verileri Yenile</span>' + ico('refresh','ic-sm') + '</button>' +
                       '<button type="button" class="hq-dd-item" id="adminChangeOwnPassBtn"><span>Şifremi Değiştir</span>' + ico('lock','ic-sm') + '</button>' +
                       '<button type="button" class="hq-dd-item" id="togLowDataBtn"><span>Hafif Veri Modu (Düşük Hız)</span><span class="badge ' + (st.lowDataMode?'ok':'') + '">' + (st.lowDataMode?'Açık':'Kapalı') + '</span></button>' +
+                      '<button type="button" class="hq-dd-item" data-dl-admin-map="street"><span>Çevrimdışı Harita İndir</span><span class="badge ' + (st.mapCacheMeta?'ok':'') + '">' + (st.mapCacheMeta ? (st.mapCacheMeta.count + ' karo') : 'İndir') + '</span></button>' +
+                      (st.mapCacheMeta ? '<button type="button" class="hq-dd-item danger" id="clearAdminMapCacheBtn"><span>Harita Önbelleğini Temizle</span></button>' : '') +
                       '<div class="hq-dd-sep"></div>' +
                       '<div class="hq-dd-lbl">Şehir Kontrolü</div>' +
                       (isSuper() ? '<button type="button" class="hq-dd-item" id="openNewCityBtn"><span>+ ' + esc(hqT('addCity')) + '</span></button>' : '') +
@@ -10033,6 +10178,8 @@
         if (el('[data-revtab]')) { st.revSubTab = el('[data-revtab]').getAttribute('data-revtab'); render(); return; }
         if (el('#openMergeCustBtn')) { openMergeCustomerDrawer(); return; }
         if (el('[data-flsub]')) { st.fleetSub = el('[data-flsub]').getAttribute('data-flsub'); render(); return; }
+        if (el('[data-dl-admin-map]')) { downloadAdminOfflineMapTiles(el('[data-dl-admin-map]').getAttribute('data-dl-admin-map')); return; }
+        if (el('#clearAdminMapCacheBtn')) { clearAdminOfflineMapCache(); return; }
         if (el('#approveAllCashHandoversBtn') || el('[data-app-all-handovers]')) { approveCashHandovers('ALL'); return; }
         if (el('[data-app-handover]')) { approveCashHandovers(el('[data-app-handover]').getAttribute('data-app-handover')); return; }
         if (el('[data-rej-handover]')) { rejectCashHandover(el('[data-rej-handover]').getAttribute('data-rej-handover')); return; }
