@@ -522,13 +522,13 @@
     body.dark .nav-item.active{background:rgba(52,211,153,.13);color:#34d399}
     .nav-item.active::before{width:3px;top:8px;bottom:8px;background:var(--fresh)}
 
-    /* Üst Çubuk: Buzlu Cam & Net Hiyerarşi */
+    /* Üst Çubuk: Net Hiyerarşi (backdrop-filter kapalı — position:fixed menülerin kaymasını önler) */
     .topbar{
       height:60px;padding:0 24px;
-      background:rgba(255,255,255,.86);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
+      background:var(--card);backdrop-filter:none;-webkit-backdrop-filter:none;
       border-bottom:1px solid var(--border)
     }
-    body.dark .topbar{background:rgba(17,22,34,.86)}
+    body.dark .topbar{background:#111622}
     .page-title{font-size:16px;font-weight:750;letter-spacing:-.025em}
     .hq-tb-search{height:34px;border-radius:10px;border:1px solid var(--border);background:var(--soft);color:var(--sub)}
     .hq-tb-search:hover{background:var(--card);border-color:var(--border-hi);color:var(--ink)}
