@@ -864,6 +864,7 @@
         abStoreFilter: 'ALL',
         npsList: loadJSON(K.NPS, []),
         storesMeta: loadJSON(K.STORES_META, {}),
+        storeCredMap: {},
         couriers: loadJSON(K.COURIERS, []),
         storeCouriers: [],
         storeCourierApprovals: loadJSON('sarga_hq_st_cr_app_v5', {}),
@@ -1314,6 +1315,46 @@
         });
         if (changed) saveJSON(K.CANDIDATES, st.candidates);
       }
+      function hashSecret(val) {
+        const s = 'sarga_v6:' + String(val || '');
+        const seeds = [2166136261, 374761393, 668265263, 2246822519];
+        return 'h1:' + seeds.map((seed, idx) => {
+          let h = seed >>> 0;
+          for (let i = 0; i < s.length; i++) {
+            h ^= s.charCodeAt(i) + idx * 31;
+            h = Math.imul(h, 16777619) >>> 0;
+          }
+          return h.toString(16).padStart(8, '0');
+        }).join('');
+      }
+      async function saveStoreCredToConfig(storeId, email, rawPass) {
+        if (!rawPass) return;
+        const client = await ensureSupabase();
+        if (!client || !navigator.onLine) return;
+        try {
+          const { data } = await client.from('sarga_config').select('value').eq('key', 'store_cred_map').maybeSingle();
+          const map = (data && data.value && typeof data.value === 'object') ? { ...data.value } : { ...(st.storeCredMap || {}) };
+          const hashed = hashSecret(rawPass);
+          if (storeId) map[String(storeId)] = hashed;
+          if (email) map[String(email).trim().toLowerCase()] = hashed;
+          st.storeCredMap = map;
+          await client.from('sarga_config').upsert([{ key: 'store_cred_map', value: map, updated_at: new Date().toISOString() }], { onConflict: 'key' });
+        } catch {}
+      }
+      async function saveCourierPinToConfig(courierId, phone, rawPin) {
+        if (!rawPin) return;
+        const client = await ensureSupabase();
+        if (!client || !navigator.onLine) return;
+        try {
+          const { data } = await client.from('sarga_config').select('value').eq('key', 'courier_pin_map').maybeSingle();
+          const map = (data && data.value && typeof data.value === 'object') ? { ...data.value } : {};
+          const hashed = hashSecret(rawPin);
+          if (courierId) map[String(courierId)] = hashed;
+          const ph = cleanPh(phone || '');
+          if (ph) map[ph] = hashed;
+          await client.from('sarga_config').upsert([{ key: 'courier_pin_map', value: map, updated_at: new Date().toISOString() }], { onConflict: 'key' });
+        } catch {}
+      }
       function genStrongPass(len) {
         const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
         let out = '';
@@ -1601,6 +1642,7 @@
             await client.from('couriers').upsert([{ id:cr.id, name:cr.name, phone:cr.phone||'', vehicle:cr.vehicle||'Motor', active:cr.active!==false }]).catch(() => {});
           }
         }
+        await saveCourierPinToConfig(cr.id, cr.phone, pinVal);
       }
 
       function isOrderHeavy(o) {
@@ -1668,10 +1710,14 @@
       let bgRenderPending = false;
       let bgRenderTimer = null;
       let isPointerSelecting = false;
+      let pointerDownTs = 0;
       let lastDdOpenTs = 0;
 
       function isUserBusyUi() {
-        if (isPointerSelecting) return true;
+        if (isPointerSelecting) {
+          if (Date.now() - pointerDownTs > 8000) isPointerSelecting = false;
+          else return true;
+        }
         if (document.querySelector('details.hq-dd[open]')) return true;
         if ($('modalOv')?.classList.contains('open')) return true;
         try {
@@ -1700,14 +1746,16 @@
             bgRenderPending = false;
             render();
           }
-        }, 500);
+        }, 450);
       }
 
-      document.addEventListener('pointerdown', () => { isPointerSelecting = true; }, { passive: true });
-      ['pointerup', 'pointercancel'].forEach(ev => document.addEventListener(ev, () => {
+      document.addEventListener('pointerdown', () => { isPointerSelecting = true; pointerDownTs = Date.now(); }, { passive: true });
+      ['pointerup', 'pointercancel', 'dragstart', 'dragend'].forEach(ev => document.addEventListener(ev, () => {
         isPointerSelecting = false;
         flushPendingBgRender();
       }, { passive: true }));
+      window.addEventListener('blur', () => { isPointerSelecting = false; flushPendingBgRender(); });
+      $('root')?.addEventListener('focusout', () => { flushPendingBgRender(); });
       document.addEventListener('selectionchange', () => {
         if (bgRenderPending && !isUserBusyUi()) flushPendingBgRender();
       });
@@ -1897,7 +1945,7 @@
                 'cms', 'featured_pkgs', 'search_pins', 'home_rails',
                 'bi_cfg', 'zero_search', 'maintenance', 'legal', 'sms_tpl', 'flags', 'webhooks',
                 'sec_cfg', 'kvkk_q', 'disputes', 'csat_logs', 'live_chats', 'auto_rules', 'backup_cfg', 'changelog',
-                'handover_notes', 'chat_cfg', 'fb_status_map', 'admin_accounts', 'founder_sec'
+                'handover_notes', 'chat_cfg', 'fb_status_map', 'admin_accounts', 'founder_sec', 'store_cred_map'
               ]);
               if (Array.isArray(cfgRows)) {
                 cfgRows.forEach(r => {
@@ -2044,6 +2092,8 @@
                     st.accounts = r.value; saveJSON(K.ACCOUNTS, st.accounts);
                   } else if (r.key === 'founder_sec' && r.value && typeof r.value === 'object') {
                     st.founderSec = { ...st.founderSec, ...r.value }; saveJSON('sarga_hq_founder_sec_v5', st.founderSec);
+                  } else if (r.key === 'store_cred_map' && r.value && typeof r.value === 'object') {
+                    st.storeCredMap = r.value;
                   }
                 });
               }
@@ -8387,7 +8437,7 @@
             '<div class="field"><label>Sahip E-posta (Giriş Hesabı)</label><input id="smEmailInp" value="' + esc(s.owner_email || '') + '" placeholder="dukan@sarga.tm" /></div>' +
             '<div class="field"><label>Telefon</label><input id="smPhoneInp" value="' + esc(s.phone || '') + '" placeholder="+993 65 ..." /></div>' +
           '</div>' +
-          '<div class="field"><label>Dükkan Giriş Şifresi ' + (s.owner_password ? '<span class="badge ok">Tanımlı</span>' : '<span class="badge warn">Belirlenmemiş</span>') + ' (Değiştirmek için yeni şifre yazın)</label><div style="display:flex;gap:6px;"><input id="smPassInp" value="" placeholder="' + (s.owner_password ? 'Değiştirmek için yeni şifre (min 6)' : 'İlk giriş şifresini belirleyin (min 6)') + '" style="flex:1;" /><button type="button" class="btn" data-gen-pass-to="smPassInp">Rastgele</button></div></div>' +
+          '<div class="field"><label>Dükkan Giriş Şifresi ' + ((s.owner_password || (st.storeCredMap && (st.storeCredMap[s.id] || (s.owner_email && st.storeCredMap[String(s.owner_email).toLowerCase()])))) ? '<span class="badge ok">Tanımlı</span>' : '<span class="badge warn">Belirlenmemiş</span>') + ' (Değiştirmek için yeni şifre yazın)</label><div style="display:flex;gap:6px;"><input id="smPassInp" value="" placeholder="' + ((s.owner_password || (st.storeCredMap && st.storeCredMap[s.id])) ? 'Değiştirmek için yeni şifre (min 6)' : 'İlk giriş şifresini belirleyin (min 6)') + '" style="flex:1;" /><button type="button" class="btn" data-gen-pass-to="smPassInp">Rastgele</button></div></div>' +
           '<details class="hq-acc" style="margin-bottom:0;">' +
             '<summary><span>Özel Modül İzinleri</span><span class="badge blue">' + activeModCnt + ' / ' + MODULE_DEFS.length + ' açık</span></summary>' +
             '<div class="hq-acc-body">' +
@@ -8786,7 +8836,7 @@
                 '<div><div class="brand-name" style="font-size:18px;">Sarga HQ</div><div class="meta-line">Yönetim Paneli Girişi</div></div>' +
               '</div>' +
               (st.pending2FaUser
-                ? '<form id="twoFaForm"><div class="field"><label>6 Haneli 2FA Kodu</label><input id="twoFaInp" required maxlength="6" placeholder="000000" /></div><button type="submit" class="btn pri" style="width:100%;justify-content:center;margin-top:12px;">Doğrula</button></form>'
+                ? '<form id="twoFaForm"><div class="field"><label>6 Haneli 2FA Kodu</label><input id="twoFaInp" required maxlength="6" placeholder="000000" /></div><button type="submit" class="btn pri" style="width:100%;justify-content:center;margin-top:12px;">Doğrula</button><button type="button" class="btn" id="cancelAdmin2faBtn" style="width:100%;justify-content:center;margin-top:8px;">← Girişe Dön</button></form>'
                 : '<form id="loginForm"><div class="field"><label>E-posta</label><input id="lgEmail" type="email" required placeholder="admin@sarga.tm" /></div><div class="field" style="margin-top:10px;"><label>Şifre</label><input id="lgPass" type="password" required placeholder="••••••" /></div><button type="submit" class="btn pri" style="width:100%;justify-content:center;margin-top:14px;">Giriş Yap</button></form>') +
             '</div></div>';
           return;
@@ -9050,6 +9100,15 @@
               if (data && data.user) {
                 const md = data.user.user_metadata || {};
                 acc = { email: data.user.email, name: md.name || data.user.email.split('@')[0], role: md.role || 'super', city: md.city || 'ALL', twoFa: md.two_fa || '123456', authMode: 'supabase' };
+              }
+            } catch {}
+          }
+          if (!acc && client && navigator.onLine) {
+            try {
+              const { data: accCfg } = await client.from('sarga_config').select('value').eq('key', 'admin_accounts').maybeSingle();
+              if (accCfg && Array.isArray(accCfg.value) && accCfg.value.length) {
+                st.accounts = accCfg.value;
+                saveJSON(K.ACCOUNTS, st.accounts);
               }
             } catch {}
           }
@@ -10461,6 +10520,7 @@
           return;
         }
 
+        if (el('#cancelAdmin2faBtn')) { st.pending2FaUser = null; render(); return; }
         if (el('#refBtn')) { loadAll(); toast('Güncellendi'); return; }
         if (el('#themeBtn')) { st.dark = !st.dark; document.body.classList.toggle('dark', st.dark); localStorage.setItem(K.DARK, st.dark?'1':'0'); render(); return; }
         if (el('#lockBtn') || el('#outBtn') || el('#outTopBtn')) {
@@ -12352,11 +12412,23 @@
           const newRow = { id:newSid, name:nm, store_type:stType, city, phone:ph, owner_email:em, owner_password:pw, address:addr, is_open:false, commission_rate:comm };
           const client = await ensureSupabase();
           if (client && navigator.onLine) {
+            let insErr = null;
             const r = await client.from('stores').insert([newRow]);
-            if (r && r.error) {
+            insErr = r?.error || null;
+            if (insErr) {
               const r2 = await client.from('stores').insert([{ id:newSid, name:nm, store_type:stType, city, phone:ph, owner_email:em, owner_password:pw, is_open:false, commission_rate:comm }]);
-              if (r2 && r2.error) { toast('Dükkan oluşturulamadı: ' + r2.error.message); return; }
+              insErr = r2?.error || null;
             }
+            if (insErr) {
+              const r3 = await client.from('stores').insert([{ id:newSid, name:nm, store_type:stType, city, phone:ph, owner_email:em, is_open:false, commission_rate:comm }]);
+              insErr = r3?.error || null;
+            }
+            if (insErr) {
+              const r4 = await client.from('stores').insert([{ id:newSid, name:nm, store_type:stType, city, phone:ph, is_open:false, commission_rate:comm }]);
+              insErr = r4?.error || null;
+            }
+            if (insErr) { toast('Dükkan oluşturulamadı: ' + insErr.message); return; }
+            await saveStoreCredToConfig(newSid, em, pw);
             await client.from('store_applications').update({ status:'approved' }).eq('id', app.id).catch(() => {});
           }
           app.status = 'approved';
@@ -12458,8 +12530,10 @@
           addAudit('Dükkan Yönetimi Güncellendi', s.name + ' · ' + SEC_LABELS[newType] + (newPass ? ' · Giriş şifresi güncellendi' : '') + (commChanged ? (' · Komisyon Onayı Gönderildi (%' + oldComm + ' → %' + reqComm + ')') : (' · %' + fullPatch.commission_rate)));
           notifyAll(); closeModal(); toast(newPass ? 'Dükkan ayarları ve yeni giriş şifresi kaydedildi' : (commChanged ? ('Ayarlar kaydedildi · Yeni komisyon (%' + reqComm + ') dükkan onayına gönderildi') : 'Dükkan ayarları kaydedildi ve panele yansıtıldı')); render();
           const fbPatch = { name:fullPatch.name, hours:fullPatch.hours, store_type:fullPatch.store_type, city:fullPatch.city, commission_rate:fullPatch.commission_rate, is_featured:fullPatch.is_featured, phone:fullPatch.phone, owner_email:fullPatch.owner_email };
-          if (newPass) fbPatch.owner_password = newPass;
-          ensureSupabase().then(client => safeUpdateStore(client, sid, fullPatch, fbPatch));
+          ensureSupabase().then(async client => {
+            await safeUpdateStore(client, sid, fullPatch, fbPatch);
+            if (newPass) await saveStoreCredToConfig(sid, fullPatch.owner_email, newPass);
+          });
           return;
         }
         if (e.target.id === 'saveNewStoreBtn') {
@@ -12476,7 +12550,13 @@
           ensureSupabase().then(async client => {
             if (!client) return;
             const r = await client.from('stores').insert([row]);
-            if (r && r.error) await client.from('stores').insert([{ id:sid, name:nm, store_type:row.store_type, city:row.city, phone:row.phone, owner_email:em, owner_password:pw, is_open:false, commission_rate:row.commission_rate }]).catch(() => {});
+            if (r && r.error) {
+              const r2 = await client.from('stores').insert([{ id:sid, name:nm, store_type:row.store_type, city:row.city, phone:row.phone, owner_email:em, is_open:false, commission_rate:row.commission_rate }]);
+              if (r2 && r2.error) {
+                await client.from('stores').insert([{ id:sid, name:nm, store_type:row.store_type, city:row.city, phone:row.phone, is_open:false, commission_rate:row.commission_rate }]).catch(() => {});
+              }
+            }
+            await saveStoreCredToConfig(sid, em, pw);
           });
           return;
         }
