@@ -1719,7 +1719,7 @@
           else return true;
         }
         if (document.querySelector('details.hq-dd[open]')) return true;
-        if ($('modalOv')?.classList.contains('open')) return true;
+        if ($('modalOv')?.classList.contains('open') || document.getElementById('spcModal')?.classList.contains('open')) return true;
         try {
           const sel = window.getSelection && window.getSelection();
           if (sel && String(sel.toString() || '').trim().length > 0) return true;
@@ -1838,6 +1838,8 @@
               } else if (row.key === 'home_rails' && Array.isArray(row.value)) {
                 st.homeRails = row.value; saveJSON(K.HOME_RAILS, st.homeRails);
                 if (!$('modalOv')?.classList.contains('open')) renderBg();
+              } else if (row.key === 'zero_search' && Array.isArray(row.value)) {
+                st.zeroSearches = row.value; saveJSON(K.ZERO_SEARCH, st.zeroSearches); renderBg();
               } else if (row.key === 'courier_telemetry' && row.value && typeof row.value === 'object') {
                 st.courierTelemetry = row.value;
               } else if (row.key === 'portal_telemetry_live' && Array.isArray(row.value)) {
@@ -2234,6 +2236,26 @@
         return cityOrders().filter(o => ['new','accepted','preparing','onway'].includes(o.status) && (now - orderTs(o)) > lim * 60000);
       }
 
+      function getUnassignedCourierOrders() {
+        const now = Date.now();
+        return cityOrders().filter(o => {
+          if (!['accepted','preparing','onway'].includes(o.status)) return false;
+          if (o.table_no || ['dinein','takeaway','walkin'].includes(String(o.order_type || '').toLowerCase())) return false;
+          if (String(o.courier_name || '').trim()) return false;
+          return o.status === 'onway' || (now - orderTs(o)) >= 2 * 60000;
+        });
+      }
+
+      const alertedUnassignedCodes = new Set();
+      function checkUnassignedCourierAlert() {
+        const list = getUnassignedCourierOrders();
+        const urgentNew = list.filter(o => o.status === 'onway' && !alertedUnassignedCodes.has(o.code));
+        if (urgentNew.length) {
+          urgentNew.forEach(o => alertedUnassignedCodes.add(o.code));
+          toast('Uyarı: ' + urgentNew.map(o => '#' + o.code).join(', ') + ' siparişi kuryesiz bekliyor — Sevkiyattan atayın!');
+        }
+      }
+
       function computeStoreGrade(s) {
         const ords = st.orders.filter(o => (o.store_id || o.storeId) === s.id);
         const cancRate = ords.length ? (ords.filter(o => o.status === 'cancelled').length / ords.length) : 0;
@@ -2328,7 +2350,7 @@
         if (!forceNow && !dc.autoFallback) return 0;
         const now = Date.now(), waitMs = Math.max(1, Number(dc.poolTimeoutMin || 5)) * 60000;
         const targets = cityOrders().filter(o => {
-          if (!['accepted','preparing'].includes(o.status) || o.courier_name || !isDispatchableOrder(o)) return false;
+          if (!['accepted','preparing','onway'].includes(o.status) || o.courier_name || !isDispatchableOrder(o)) return false;
           return !!forceNow || (now - orderTs(o)) >= waitMs;
         });
         if (!targets.length) return 0;
@@ -5928,13 +5950,31 @@
         if (st.mktSub === 'trends') {
           const g = st.mktGrowth || {};
           const csEn = g.crossSellEnabled !== false;
-          const top20 = [...st.trendSearches].sort((a, b) => Number(b.count||0) - Number(a.count||0)).slice(0, 20);
+          const missingMap = new Map();
+          (st.zeroSearches || []).forEach(x => {
+            const term = typeof x === 'string' ? x.trim() : String(x?.term || '').trim();
+            if (!term) return;
+            const k = term.toLowerCase();
+            const cnt = typeof x === 'string' ? 1 : Math.max(1, Number(x?.count || 1));
+            const prev = missingMap.get(k);
+            if (prev) prev.count += cnt;
+            else missingMap.set(k, { term, count: cnt, key: k });
+          });
+          const top20 = [...missingMap.values()].sort((a, b) => b.count - a.count).slice(0, 20);
           return '<div class="panel">' + subBar +
             '<div class="grid-2-eq">' +
               '<div class="disp-card" style="min-height:0;gap:10px;">' +
-                '<div class="disp-card-head" style="margin-bottom:0;"><b style="font-size:13.5px;">Trend Aramalar</b><button type="button" class="btn blue" id="shareTrendsStoresBtn" style="height:27px;font-size:11px;">Dükkanlara Duyur</button></div>' +
-                '<div style="display:flex;gap:6px;"><input id="trTermInp" class="search-inp" style="height:33px;" placeholder="Aranan ürün (ör. Lazanya)" /><input id="trCntInp" type="number" value="25" style="width:72px;height:33px;border:1px solid var(--border-hi);border-radius:9px;padding:0 8px;background:var(--soft);" /><button type="button" class="btn pri" id="addTrendBtn" style="height:33px;">Ekle</button></div>' +
-                '<div>' + top20.map((t, i) => '<div class="row-card" style="padding:7px 0;"><div><b>' + (i+1) + '. ' + esc(t.term) + '</b> <span class="badge ok">' + Number(t.count||0) + ' arama</span></div><button type="button" class="hq-ghost-x" data-del-trend="' + i + '">' + ico('x','ic-sm') + '</button></div>').join('') + '</div>' +
+                '<div class="disp-card-head" style="margin-bottom:0;">' +
+                  '<div><b style="font-size:13.5px;">Olmayan Ürün Trend Aramaları (Otomatik)</b><div class="meta-line">Müşterilerin arayıp vitrinde bulamadığı ürünler otomatik sayılır.</div></div>' +
+                  '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+                    (top20.length ? '<button type="button" class="btn" id="clearMissingTrendsBtn" style="height:27px;font-size:11px;">Temizle</button>' : '') +
+                    '<button type="button" class="btn blue" id="shareTrendsStoresBtn" style="height:27px;font-size:11px;">Dükkanlara Duyur</button>' +
+                  '</div>' +
+                '</div>' +
+                '<div>' + (top20.length
+                  ? top20.map((t, i) => '<div class="row-card" style="padding:7px 0;"><div><b>' + (i+1) + '. ' + esc(t.term) + '</b> <span class="badge ok">' + Number(t.count||1) + ' arama</span></div><button type="button" class="hq-ghost-x" data-del-zero-trend="' + esc(t.key) + '" title="Kaldır">' + ico('x','ic-sm') + '</button></div>').join('')
+                  : '<div class="empty" style="padding:18px;">Henüz bulunamayan ürün araması yok. Müşteriler vitrinde olmayan bir ürün aradığında burada otomatik listelenir.</div>') +
+                '</div>' +
               '</div>' +
               '<div class="disp-card" style="min-height:0;gap:10px;">' +
                 '<div class="disp-card-head" style="margin-bottom:0;">' +
@@ -8858,9 +8898,18 @@
         const navIcons = { overview:'dash', orders:'orders', stores:'store', customers:'users', fleet:'fleet', finance:'finance', marketing:'tag', cms:'layout', bi:'chart', ops:'shield' };
         const views = { overview:renderOverview, orders:renderOrders, stores:renderStores, customers:renderCustomers, fleet:renderFleet, finance:renderFinance, marketing:renderMarketing, cms:renderCms, bi:renderBI, ops:renderOps };
         const slaDelayedCnt = getSlaDelayedOrders().length;
+        const unassignedCnt = getUnassignedCourierOrders().length;
         const radAlertCnt = st.telemetry.filter(x => !x.resolved).length + (st.anomalies || []).length;
-        const bellTotal = slaDelayedCnt + radAlertCnt + pendingTotal + pendStCrBadge + pendCrAppsBadge;
+        const bellTotal = slaDelayedCnt + unassignedCnt + radAlertCnt + pendingTotal + pendStCrBadge + pendCrAppsBadge;
+        checkUnassignedCourierAlert();
         const isCityPaused = st.activeCity !== 'ALL' && st.pausedCities.includes(st.activeCity);
+
+        const prevAccState = new Map();
+        $('root').querySelectorAll('details.hq-acc').forEach((d, idx) => {
+          const k = (d.querySelector('summary')?.textContent || '').trim().slice(0, 60) || ('acc_' + idx);
+          prevAccState.set(k, d.hasAttribute('open'));
+        });
+        const prevRootTab = $('root').dataset.hqTab || '';
 
         $('root').innerHTML =
           '<div class="hq-shell">' +
@@ -8896,6 +8945,7 @@
                     '<summary class="icon-btn" title="Bildirimler & Alarmlar" style="position:relative;">' + ico('bell','ic-sm') + (bellTotal ? '<span class="hq-bell-cnt">' + bellTotal + '</span>' : '') + '</summary>' +
                     '<div class="hq-dd-panel" style="min-width:265px;">' +
                       '<div class="hq-dd-lbl">Alarmlar & Onaylar (' + bellTotal + ')</div>' +
+                      (unassignedCnt ? '<button type="button" class="hq-dd-item danger" id="topUnassignedJumpBtn"><span>Kurye Atanmamış Sipariş</span><b>' + unassignedCnt + '</b></button>' : '') +
                       (slaDelayedCnt ? '<button type="button" class="hq-dd-item danger" id="topSlaJumpBtn"><span>SLA 40+ dk Geciken Sipariş</span><b>' + slaDelayedCnt + '</b></button>' : '') +
                       (radAlertCnt ? '<button type="button" class="hq-dd-item danger" id="topTelemetryBtn"><span>Radar & Telemetri Alarmı</span><b>' + radAlertCnt + '</b></button>' : '') +
                       (pendingTotal ? '<button type="button" class="hq-dd-item" data-nav="stores" data-ssub="' + (pendingProfileStores().length ? 'profiles' : (pendingAppList().length ? 'apps' : 'approval')) + '"><span>Bekleyen Dükkan / Ürün Onayı</span><b>' + pendingTotal + '</b></button>' : '') +
@@ -8933,6 +8983,16 @@
         if (st.tab === 'fleet' && st.fleetSub === 'zones') setTimeout(initFleetZoneMap, 60);
         polishHqUi();
         if (window.__HQ_AFTER_RENDER) window.__HQ_AFTER_RENDER();
+        if (prevRootTab === st.tab && prevAccState.size) {
+          $('root').querySelectorAll('details.hq-acc').forEach((d, idx) => {
+            const k = (d.querySelector('summary')?.textContent || '').trim().slice(0, 60) || ('acc_' + idx);
+            if (prevAccState.has(k)) {
+              if (prevAccState.get(k)) d.setAttribute('open', '');
+              else d.removeAttribute('open');
+            }
+          });
+        }
+        $('root').dataset.hqTab = st.tab;
         if (window.SARGA_I18N) window.SARGA_I18N.applyAll(st.lang);
       }
 
@@ -9379,6 +9439,7 @@
           }
           return;
         }
+        if (el('#topUnassignedJumpBtn')) { st.tab = 'orders'; st.ordSub = 'dispatch'; render(); return; }
         if (el('#topSlaJumpBtn')) { st.tab = 'orders'; st.ordSub = 'table'; st.ordFilter = 'sla40'; render(); return; }
         if (el('#topTelemetryBtn')) { st.tab = 'ops'; st.opsSub = 'system'; st.sysSub = 'telemetry'; render(); return; }
         if (el('#addDistrictRowBtn')) {
@@ -9492,7 +9553,7 @@
           toast(city + (paused ? ' tekrar siparişe açıldı' : ' acil olarak duraklatıldı')); loadTable('stores'); return;
         }
         if (el('[data-smart-assign]')) { await smartAssignOrder(el('[data-smart-assign]').getAttribute('data-smart-assign')); return; }
-        if (el('#smartAssignAllBtn')) { for (const o of cityOrders().filter(x => ['new','accepted','preparing'].includes(x.status) && !x.courier_name && isDispatchableOrder(x))) await smartAssignOrder(o.code); return; }
+        if (el('#smartAssignAllBtn')) { for (const o of cityOrders().filter(x => ['new','accepted','preparing','onway'].includes(x.status) && !x.courier_name && isDispatchableOrder(x))) await smartAssignOrder(o.code); return; }
         if (el('[data-ab-recover]')) {
           const aid = el('[data-ab-recover]').getAttribute('data-ab-recover');
           const ab = st.abandonedCarts.find(x => String(x.id) === String(aid)); if (!ab) return;
@@ -9828,15 +9889,22 @@
         }
         if (el('#publishI18nBtn')) { bridgePublish('prod_translations', st.prodTranslations); toast('Tüm ürün çevirileri vitrine yayınlandı'); return; }
         if (el('#runImgScanBtn')) { runImageHealthScan(); return; }
-        if (el('#addTrendBtn')) {
-          const term = ($('trTermInp')?.value||'').trim(), cnt = Math.max(1, Number($('trCntInp')?.value||10)); if (!term) return;
-          st.trendSearches.unshift({ term, count:cnt }); saveJSON(K.TREND_SEARCH, st.trendSearches); bridgePublish('trend_search', st.trendSearches); render(); return;
+        if (el('[data-del-zero-trend]')) {
+          const delKey = el('[data-del-zero-trend]').getAttribute('data-del-zero-trend');
+          st.zeroSearches = (st.zeroSearches || []).filter(x => (typeof x === 'string' ? x : String(x?.term || '')).trim().toLowerCase() !== delKey);
+          saveJSON(K.ZERO_SEARCH, st.zeroSearches); bridgePublish('zero_search', st.zeroSearches); render(); return;
         }
-        if (el('[data-del-trend]')) { st.trendSearches.splice(+el('[data-del-trend]').getAttribute('data-del-trend'), 1); saveJSON(K.TREND_SEARCH, st.trendSearches); bridgePublish('trend_search', st.trendSearches); render(); return; }
+        if (el('#clearMissingTrendsBtn')) {
+          st.zeroSearches = []; st.trendSearches = [];
+          saveJSON(K.ZERO_SEARCH, []); saveJSON(K.TREND_SEARCH, []);
+          bridgePublish('zero_search', []); bridgePublish('trend_search', []);
+          toast('Olmayan ürün arama listesi temizlendi'); render(); return;
+        }
         if (el('#shareTrendsStoresBtn')) {
-          const top5 = [...st.trendSearches].sort((a,b)=>Number(b.count||0)-Number(a.count||0)).slice(0,5).map(t => t.term).join(', ');
-          st.cms.storeNotice = 'Bu haftanın şehirde en çok aranan ürünleri: ' + top5 + ' — kataloğunuza ekleyerek satışınızı artırabilirsiniz.';
-          saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); addAudit('Trend Arama Paylaşıldı', top5); toast('Trend raporu tüm dükkanlara yayınlandı'); return;
+          const top5 = [...(st.zeroSearches || [])].map(x => typeof x === 'string' ? { term:x, count:1 } : x).filter(x => x && x.term).sort((a,b)=>Number(b.count||0)-Number(a.count||0)).slice(0,5).map(t => t.term + ' (' + Number(t.count||1) + ' arama)').join(', ');
+          if (!top5) { toast('Paylaşılacak bulunamayan ürün araması henüz yok'); return; }
+          st.cms.storeNotice = 'Müşterilerin arayıp vitrinde bulamadığı ürünler: ' + top5 + ' — kataloğunuza ekleyerek satışınızı artırabilirsiniz.';
+          saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); addAudit('Olmayan Ürün Trendi Paylaşıldı', top5); toast('Olmayan ürün raporu tüm dükkanlara yayınlandı'); return;
         }
         if (el('[data-fsub]')) { st.finSub = el('[data-fsub]').getAttribute('data-fsub'); render(); return; }
         if (el('[data-fasub]')) { st.finAdvSub = el('[data-fasub]').getAttribute('data-fasub'); render(); return; }
