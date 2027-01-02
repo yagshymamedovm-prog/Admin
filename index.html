@@ -1319,13 +1319,21 @@
         }
       }
 
+      function safeRemoveLeafletMap(m) {
+        if (!m) return;
+        try { if (typeof m.stop === 'function') m.stop(); } catch {}
+        try { if (typeof m.off === 'function') m.off(); } catch {}
+        try { m._animatingZoom = false; } catch {}
+        try { m.remove(); } catch {}
+      }
+
       function cleanupInactiveMaps() {
         if (!(st.tab === 'orders' && st.ordSub === 'livemap') && dispatchMap) {
-          try { dispatchMap.remove(); } catch {}
-          dispatchMap = null;
+          safeRemoveLeafletMap(dispatchMap);
+          dispatchMap = null; dispatchOverlayLayer = null;
         }
         if (!(st.tab === 'fleet' && st.fleetSub === 'zones') && fleetZoneMap) {
-          try { fleetZoneMap.remove(); } catch {}
+          safeRemoveLeafletMap(fleetZoneMap);
           fleetZoneMap = null; fleetDrawLayer = null; fleetPreviewRect = null; fleetEditHandles = [];
         }
       }
@@ -1870,7 +1878,69 @@
         } catch {}
         const ae = document.activeElement;
         if (ae && $('root')?.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return true;
+        const lci = $('liveChatInp');
+        if (lci && String(lci.value || '').trim().length > 0) return true;
         return false;
+      }
+
+      function dedupeLiveChats(raw) {
+        const cleanWho = (s, fb) => String(s || '').replace(/\s*\((?:Dükkan|İşletme|Kurye|Müşteri)\)\s*$/i, '').trim() || fb || '';
+        const byKey = new Map();
+        const order = [];
+        (Array.isArray(raw) ? raw : []).forEach(c => {
+          if (!c || typeof c !== 'object') return;
+          const cr = String(c.role || 'store').toLowerCase();
+          let ctid = String(c.targetId || c.storeId || '').trim();
+          const cname = cleanWho(c.who, ctid || c.id);
+          if (!ctid && cname) {
+            if (cr === 'store') {
+              const stMatch = (st.stores || []).find(s => String(s.name || '').trim().toLowerCase() === cname.toLowerCase());
+              if (stMatch) ctid = String(stMatch.id);
+            } else if (cr === 'courier') {
+              const crMatch = (st.couriers || []).find(x => String(x.name || '').trim().toLowerCase() === cname.toLowerCase());
+              if (crMatch) ctid = String(crMatch.id);
+            }
+          }
+          const key = ctid ? (cr + ':' + ctid) : (cr + ':nm:' + cname.toLowerCase());
+          if (!byKey.has(key)) {
+            const canon = {
+              id: ctid ? ('ch_' + cr + '_' + ctid) : (c.id || ('ch_' + cr + '_' + cname.toLowerCase().replace(/\W+/g, '_'))),
+              who: cname, role: cr, targetId: ctid, storeId: cr === 'store' ? ctid : '',
+              phone: String(c.phone || ''), unread: Number(c.unread || 0), msgs: []
+            };
+            byKey.set(key, canon);
+            order.push(canon);
+          }
+          const dst = byKey.get(key);
+          if (cname && (!dst.who || dst.who === dst.targetId)) dst.who = cname;
+          if (!dst.phone && c.phone) dst.phone = String(c.phone);
+          dst.unread = Math.max(Number(dst.unread || 0), Number(c.unread || 0));
+          (Array.isArray(c.msgs) ? c.msgs : []).forEach(m => {
+            if (!m || !m.text) return;
+            const mFrom = m.from === 'me' ? 'me' : 'them';
+            const mTs = Number(m.ts || 0);
+            const dup = dst.msgs.some(x => x.from === mFrom && x.text === m.text && Math.abs(Number(x.ts || 0) - mTs) < 2500);
+            if (!dup) dst.msgs.push({ from: mFrom, text: String(m.text), ts: mTs });
+          });
+        });
+        order.forEach(c => {
+          c.msgs.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+          if (c.msgs.length > 100) c.msgs = c.msgs.slice(-100);
+        });
+        return order;
+      }
+
+      function renderLiveChatMsgsHtml(cur) {
+        if (!cur || !cur.msgs || !cur.msgs.length) return '<div class="disp-empty">İlk mesajı aşağıdan gönderin.</div>';
+        return cur.msgs.map(m => {
+          const isAdm = m.from === 'me';
+          const senderLbl = isAdm ? 'Sarga Merkez (Admin)' : esc(cur.who);
+          return '<div style="align-self:' + (isAdm ? 'flex-end' : 'flex-start') + ';max-width:84%;padding:8px 11px;border-radius:11px;font-size:12.5px;line-height:1.45;background:' + (isAdm ? '#1f2937;color:#fff' : 'var(--soft);color:var(--ink)') + ';">' +
+            '<div style="font-size:10px;font-weight:700;opacity:.72;margin-bottom:2px;">' + senderLbl + '</div>' +
+            '<div>' + esc(m.text) + '</div>' +
+            '<div style="font-size:9.5px;opacity:.68;margin-top:3px;">' + fmtDate(m.ts) + '</div>' +
+          '</div>';
+        }).join('');
       }
 
       function renderBg() {
@@ -1980,8 +2050,14 @@
               const row = payload && payload.new;
               if (!row || !row.key || st.finDemoActive) return;
               if (row.key === 'live_chats' && Array.isArray(row.value)) {
-                st.liveChats = row.value; saveJSON(K.LIVE_CHATS, st.liveChats);
-                if (!document.activeElement || document.activeElement.id !== 'liveChatInp') renderBg();
+                st.liveChats = dedupeLiveChats(row.value); saveJSON(K.LIVE_CHATS, st.liveChats);
+                const msgsBox = $('hqLiveChatMsgs');
+                if (st.tab === 'ops' && st.opsSub === 'support' && st.supAdvSub === 'chat' && msgsBox) {
+                  const cur = st.liveChats.find(c => c.id === st.activeChatId) || st.liveChats[0];
+                  if (cur) { st.activeChatId = cur.id; msgsBox.innerHTML = renderLiveChatMsgsHtml(cur); msgsBox.scrollTop = msgsBox.scrollHeight; }
+                } else {
+                  renderBg();
+                }
               } else if (row.key === 'chat_cfg' && row.value && typeof row.value === 'object') {
                 st.chatCfg = { store:true, courier:true, customer:false, ...row.value }; saveJSON('sarga_hq_chat_cfg_v5', st.chatCfg); renderBg();
               } else if (row.key === 'comm_approvals' && row.value && typeof row.value === 'object') {
@@ -2241,7 +2317,7 @@
                   } else if (r.key === 'csat_logs' && Array.isArray(r.value)) {
                     st.csatLogs = r.value; saveJSON(K.CSAT_LOGS, st.csatLogs);
                   } else if (r.key === 'live_chats' && Array.isArray(r.value)) {
-                    st.liveChats = r.value; saveJSON(K.LIVE_CHATS, st.liveChats);
+                    st.liveChats = dedupeLiveChats(r.value); saveJSON(K.LIVE_CHATS, st.liveChats);
                   } else if (r.key === 'auto_rules' && Array.isArray(r.value)) {
                     st.autoRules = r.value; saveJSON(K.AUTO_RULES, st.autoRules);
                   } else if (r.key === 'backup_cfg' && r.value && typeof r.value === 'object') {
@@ -3261,11 +3337,11 @@
             refreshDispatchMapOverlays();
             return;
           }
-          if (dispatchMap) { try { dispatchMap.remove(); } catch {} dispatchMap = null; dispatchOverlayLayer = null; }
+          if (dispatchMap) { safeRemoveLeafletMap(dispatchMap); dispatchMap = null; dispatchOverlayLayer = null; }
           dispatchMap = window.L.map(box, {
             fadeAnimation: false,
-            zoomAnimation: !st.lowDataMode,
-            markerZoomAnimation: !st.lowDataMode
+            zoomAnimation: false,
+            markerZoomAnimation: false
           }).setView([savedView ? savedView.lat : center.lat, savedView ? savedView.lng : center.lng], savedView ? savedView.zoom : 13);
 
           const url = st.dark ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png' : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
@@ -3893,10 +3969,10 @@
         const dists = activeDistricts(), c0 = dists[0] || { lat: 39.5108, lng: 54.3671 };
         try {
           await ensureLeaflet();
-          if (fleetZoneMap) { try { fleetZoneMap.remove(); } catch {} fleetZoneMap = null; }
+          if (fleetZoneMap) { safeRemoveLeafletMap(fleetZoneMap); fleetZoneMap = null; }
           fleetDrawLayer = null; fleetPreviewRect = null; fleetEditHandles = [];
           const initView = st.zoneMapView || { lat: Number(c0.lat || 39.5108), lng: Number(c0.lng || 54.3671), zoom: 13 };
-          const mapOpts = { rotate: true, touchRotate: true, shiftKeyRotate: true, bearing: Number(st.zoneMapBearing || 0), rotateControl: false, fadeAnimation: !st.lowDataMode, zoomAnimation: !st.lowDataMode };
+          const mapOpts = { rotate: true, touchRotate: true, shiftKeyRotate: true, bearing: Number(st.zoneMapBearing || 0), rotateControl: false, fadeAnimation: false, zoomAnimation: false, markerZoomAnimation: false };
           fleetZoneMap = window.L.map(box, mapOpts).setView([initView.lat, initView.lng], initView.zoom);
           if (typeof fleetZoneMap.setBearing === 'function') fleetZoneMap.setBearing(Number(st.zoneMapBearing || 0));
 
@@ -7148,8 +7224,10 @@
         }
 
         if (st.supAdvSub === 'chat') {
+          st.liveChats = dedupeLiveChats(st.liveChats);
           const cc = { store:true, courier:true, customer:false, ...(st.chatCfg || {}) };
           const cur = st.liveChats.find(c => c.id === st.activeChatId) || st.liveChats[0];
+          if (cur && st.activeChatId !== cur.id) st.activeChatId = cur.id;
           const cQuick = ['Kurye yönlendirildi, yolda.', 'Kontrol ediyorum, 2 dk içinde dönüş yapacağım.', 'Sorun çözüldü, iyi çalışmalar.'];
           return '<div class="panel">' + subBar + sNav +
             '<div class="ord-flt-box" style="margin-bottom:12px;">' +
@@ -7183,14 +7261,14 @@
               '</div>' +
               '<div class="disp-card" style="min-height:330px;gap:9px;">' +
                 (cur
-                  ? '<div class="disp-card-head" style="margin-bottom:0;"><div><b>' + esc(cur.who) + '</b><div class="meta-line" style="margin:0;">' + (cur.role==='courier'?'Kurye kanalına canlı düşer':'Dükkan paneline canlı bildirim olarak düşer') + '</div></div><span class="badge ok">Canlı</span></div>' +
-                    '<div style="flex:1;max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding:4px 0;">' +
-                      (cur.msgs.length ? cur.msgs.map(m => '<div style="align-self:' + (m.from==='me'?'flex-end':'flex-start') + ';max-width:84%;padding:8px 11px;border-radius:11px;font-size:12.5px;line-height:1.45;background:' + (m.from==='me'?'#1f2937;color:#fff':'var(--soft);color:var(--ink)') + ';">' + esc(m.text) + '<div style="font-size:9.5px;opacity:.7;margin-top:3px;">' + fmtDate(m.ts) + '</div></div>').join('') : '<div class="disp-empty">İlk mesajı aşağıdan gönderin.</div>') +
+                  ? '<div class="disp-card-head" style="margin-bottom:0;"><div><b>' + esc(cur.who) + '</b><div class="meta-line" style="margin:0;">' + (cur.role==='courier'?'Kurye kanalına canlı düşer · Yanıtınız "Sarga Merkez (Admin)" olarak gider':'Dükkan paneline canlı düşer · Yanıtınız "Sarga Merkez (Admin)" olarak gider') + '</div></div><span class="badge ok">Canlı</span></div>' +
+                    '<div id="hqLiveChatMsgs" style="flex:1;max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding:4px 0;">' +
+                      renderLiveChatMsgsHtml(cur) +
                     '</div>' +
                     '<div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border);">' +
                       cQuick.map(q => '<button type="button" class="btn" style="height:26px;font-size:11px;" data-chat-quick="' + esc(q) + '">' + esc(q) + '</button>').join('') +
                     '</div>' +
-                    '<div style="display:flex;gap:6px;"><input id="liveChatInp" class="search-inp" style="max-width:none;height:35px;" placeholder="Yanıtınızı yazın ve gönderin..." /><button type="button" class="btn pri" id="sendLiveChatBtn" style="height:35px;">Gönder</button></div>'
+                    '<div style="display:flex;gap:6px;"><input id="liveChatInp" class="search-inp" style="max-width:none;height:35px;" placeholder="Admin olarak yanıtınızı yazın ve gönderin..." /><button type="button" class="btn pri" id="sendLiveChatBtn" style="height:35px;">Gönder</button></div>'
                   : '<div class="disp-empty">Sohbet başlatmak veya okumak için soldan bir kişi seçin.</div>') +
               '</div>' +
             '</div></div>';
@@ -10712,13 +10790,17 @@
         }
         if (el('#startStoreChatBtn')) {
           const raw = $('newChatTargetSel')?.value || ''; if (!raw) return;
-          const [role, id] = raw.split(':');
-          let ex = st.liveChats.find(c => c.role === role && String(c.targetId || c.storeId || '') === String(id));
+          const idxSep = raw.indexOf(':');
+          const role = raw.slice(0, idxSep), id = raw.slice(idxSep + 1);
+          st.liveChats = dedupeLiveChats(st.liveChats);
+          const canonId = 'ch_' + role + '_' + id;
+          let ex = st.liveChats.find(c => c.id === canonId || (c.role === role && String(c.targetId || c.storeId || '') === String(id)));
           if (!ex) {
+            const crObj = role === 'courier' ? st.couriers.find(x => String(x.id) === String(id)) : null;
             const name = role === 'courier'
-              ? ((st.couriers.find(x => String(x.id) === String(id)) || {}).name || id)
+              ? ((crObj && crObj.name) || id)
               : (storeById(id).name || id);
-            ex = { id:'ch_'+Date.now(), who: name, role, targetId: id, storeId: role === 'store' ? id : '', unread: 0, msgs: [] };
+            ex = { id: canonId, who: name, role, targetId: id, storeId: role === 'store' ? id : '', phone: crObj ? (crObj.phone || '') : '', unread: 0, msgs: [] };
             st.liveChats.unshift(ex); saveJSON(K.LIVE_CHATS, st.liveChats); bridgePublish('live_chats', st.liveChats);
           }
           st.activeChatId = ex.id; render(); return;
@@ -10741,25 +10823,34 @@
           render(); return;
         }
         if (el('#sendLiveChatBtn')) {
-          const c = st.liveChats.find(x => x.id === st.activeChatId), txt = ($('liveChatInp')?.value || '').trim();
+          st.liveChats = dedupeLiveChats(st.liveChats);
+          const c = st.liveChats.find(x => x.id === st.activeChatId) || st.liveChats[0], txt = ($('liveChatInp')?.value || '').trim();
           if (!c || !txt) return;
           if ($('liveChatInp')) $('liveChatInp').value = '';
           const tid = String(c.targetId || c.storeId || c.id || '');
+          const crObj = c.role === 'courier' ? st.couriers.find(x => String(x.id) === tid) : null;
+          const metaPhone = c.phone || (crObj ? (crObj.phone || '') : '');
           if (!st.sandboxMode && window.SARGA_BRIDGE && typeof window.SARGA_BRIDGE.appendLiveChatMessage === 'function') {
-            const updated = await window.SARGA_BRIDGE.appendLiveChatMessage(c.role || 'store', tid, c.who || tid, 'me', txt);
-            if (Array.isArray(updated)) { st.liveChats = updated; saveJSON(K.LIVE_CHATS, st.liveChats); }
+            const updated = await window.SARGA_BRIDGE.appendLiveChatMessage(c.role || 'store', tid, c.who || tid, 'me', txt, { phone: metaPhone });
+            if (Array.isArray(updated)) {
+              st.liveChats = dedupeLiveChats(updated);
+              st.activeChatId = 'ch_' + (c.role || 'store') + '_' + tid;
+              saveJSON(K.LIVE_CHATS, st.liveChats);
+            }
           } else {
             c.msgs.push({ from:'me', text:txt, ts:Date.now() }); saveJSON(K.LIVE_CHATS, st.liveChats); bridgePublish('live_chats', st.liveChats);
           }
-          if (c.role === 'store' && (c.storeId || c.targetId)) {
-            const sid = c.storeId || c.targetId;
-            st.directNotice[sid] = { id:'chat_'+Date.now(), storeId:sid, title:'Canlı Destek (' + (st.user?.name||'Admin') + ')', tone:'info', text:txt, ts:Date.now(), active:true };
-            saveJSON(K.DIRECT_NOTICE, st.directNotice); bridgePublish('direct_notice', st.directNotice);
-          } else if (c.role === 'courier') {
-            st.cms.fleetNotice = '[' + c.who + '] ' + txt;
-            saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms);
+          addAudit('Canlı Destek Mesajı', c.who + ': ' + txt.slice(0, 50));
+          const msgsBox = $('hqLiveChatMsgs');
+          const refreshed = st.liveChats.find(x => x.id === st.activeChatId);
+          if (msgsBox && refreshed) {
+            msgsBox.innerHTML = renderLiveChatMsgsHtml(refreshed);
+            msgsBox.scrollTop = msgsBox.scrollHeight;
+            $('liveChatInp')?.focus();
+          } else {
+            render();
           }
-          addAudit('Canlı Destek Mesajı', c.who + ': ' + txt.slice(0, 50)); render(); return;
+          return;
         }
         if (el('[data-del-dp]')) {
           const idx = +el('[data-del-dp]').getAttribute('data-del-dp'), d = st.disputes[idx];
@@ -13397,12 +13488,14 @@
           rd.onload = () => {
             const img = new Image();
             img.onload = () => {
-              const maxW = 900, scale = Math.min(1, maxW / (img.width || maxW));
+              const maxW = 1600, scale = Math.min(1, maxW / (img.width || maxW));
               const cw = Math.round((img.width || maxW) * scale), ch = Math.round((img.height || 360) * scale);
               const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
-              cv.getContext('2d').drawImage(img, 0, 0, cw, ch);
-              let dataUrl = cv.toDataURL('image/webp', 0.78);
-              if (!dataUrl.startsWith('data:image/webp')) dataUrl = cv.toDataURL('image/jpeg', 0.78);
+              const ctx = cv.getContext('2d');
+              ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+              ctx.drawImage(img, 0, 0, cw, ch);
+              let dataUrl = cv.toDataURL('image/webp', 0.92);
+              if (!dataUrl.startsWith('data:image/webp')) dataUrl = cv.toDataURL('image/jpeg', 0.92);
               if ($('bnImgInp')) $('bnImgInp').value = dataUrl;
               updateBannerDrawerPreview();
               toast('Görsel optimize edildi (' + Math.round((dataUrl.length * 0.75) / 1024) + ' KB)');
