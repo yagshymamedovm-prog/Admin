@@ -876,6 +876,9 @@
         ovFeedTab: 'tickets',
         orderCallStatus: loadJSON('sarga_hq_call_st_v5', {}),
         crPayoutHistory: loadJSON('sarga_hq_cr_pay_hist_v5', []),
+        cashHandovers: loadJSON('sarga_hq_cash_handovers_v5', []),
+        handoverCodes: loadJSON('sarga_hq_handover_codes_v5', {}),
+        shiftZeros: loadJSON('sarga_hq_shift_zeros_v5', {}),
         candStageFilter: 'open',
         candQuery: '',
         candVehFilter: 'ALL',
@@ -1734,6 +1737,15 @@
           bgRenderPending = true;
           return;
         }
+        // Harita açıkken tüm DOM'u silip haritayı yanıp söndürme — yalnızca işaretçileri yerinde güncelle!
+        if (st.tab === 'orders' && st.ordSub === 'livemap' && dispatchMap && $('hqDispatchMap')) {
+          refreshDispatchMapOverlays();
+          return;
+        }
+        if (st.tab === 'fleet' && st.fleetSub === 'zones' && fleetZoneMap && $('hqFleetZoneMap')) {
+          bgRenderPending = true;
+          return;
+        }
         bgRenderPending = false;
         render();
       }
@@ -1840,6 +1852,16 @@
                 if (!$('modalOv')?.classList.contains('open')) renderBg();
               } else if (row.key === 'zero_search' && Array.isArray(row.value)) {
                 st.zeroSearches = row.value; saveJSON(K.ZERO_SEARCH, st.zeroSearches); renderBg();
+              } else if (row.key === 'courier_cash_handovers' && Array.isArray(row.value)) {
+                const prevPend = (st.cashHandovers || []).filter(x => x.status === 'pending').length;
+                st.cashHandovers = row.value; saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
+                const nextPend = st.cashHandovers.filter(x => x.status === 'pending').length;
+                if (nextPend > prevPend) toast('Yeni kurye nakit teslim talebi geldi!');
+                renderBg();
+              } else if (row.key === 'courier_handover_codes' && row.value && typeof row.value === 'object') {
+                st.handoverCodes = row.value; saveJSON('sarga_hq_handover_codes_v5', st.handoverCodes); renderBg();
+              } else if (row.key === 'courier_shift_zeros' && row.value && typeof row.value === 'object') {
+                st.shiftZeros = row.value; saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros); renderBg();
               } else if (row.key === 'courier_telemetry' && row.value && typeof row.value === 'object') {
                 st.courierTelemetry = row.value;
               } else if (row.key === 'portal_telemetry_live' && Array.isArray(row.value)) {
@@ -1947,7 +1969,8 @@
                 'cms', 'featured_pkgs', 'search_pins', 'home_rails',
                 'bi_cfg', 'zero_search', 'maintenance', 'legal', 'sms_tpl', 'flags', 'webhooks',
                 'sec_cfg', 'kvkk_q', 'disputes', 'csat_logs', 'live_chats', 'auto_rules', 'backup_cfg', 'changelog',
-                'handover_notes', 'chat_cfg', 'fb_status_map', 'admin_accounts', 'founder_sec', 'store_cred_map'
+                'handover_notes', 'chat_cfg', 'fb_status_map', 'admin_accounts', 'founder_sec', 'store_cred_map',
+                'courier_cash_handovers', 'courier_handover_codes', 'courier_shift_zeros'
               ]);
               if (Array.isArray(cfgRows)) {
                 cfgRows.forEach(r => {
@@ -2096,6 +2119,12 @@
                     st.founderSec = { ...st.founderSec, ...r.value }; saveJSON('sarga_hq_founder_sec_v5', st.founderSec);
                   } else if (r.key === 'store_cred_map' && r.value && typeof r.value === 'object') {
                     st.storeCredMap = r.value;
+                  } else if (r.key === 'courier_cash_handovers' && Array.isArray(r.value)) {
+                    st.cashHandovers = r.value; saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
+                  } else if (r.key === 'courier_handover_codes' && r.value && typeof r.value === 'object') {
+                    st.handoverCodes = r.value; saveJSON('sarga_hq_handover_codes_v5', st.handoverCodes);
+                  } else if (r.key === 'courier_shift_zeros' && r.value && typeof r.value === 'object') {
+                    st.shiftZeros = r.value; saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros);
                   }
                 });
               }
@@ -2967,137 +2996,165 @@
           }).join('') : '<tr><td colspan="7" class="empty">Seçili filtrelerde sipariş bulunamadı.</td></tr>') + '</tbody></table></div></div>';
       }
 
+      let dispatchOverlayLayer = null;
+
+      function refreshDispatchMapOverlays() {
+        if (!dispatchMap || !window.L) return;
+        const dists = activeDistricts();
+        const c0 = dists[0] || { lat: 39.5108, lng: 54.3671 };
+        const center = validCoord(c0.lat, c0.lng) ? { lat: Number(c0.lat), lng: Number(c0.lng) } : { lat: 39.5108, lng: 54.3671 };
+        const ml = st.mapLayers || { stores:true, ops:true, zones:true, bi:false };
+        if (dispatchOverlayLayer) dispatchOverlayLayer.clearLayers();
+        else dispatchOverlayLayer = window.L.layerGroup().addTo(dispatchMap);
+
+        if (ml.zones) {
+          const pal = ['#2563eb','#7c3aed','#d97706','#0891b2','#db2777','#4f46e5'];
+          dists.forEach((d, idx) => {
+            const pts = getZonePoints(d);
+            if (!pts || !pts.every(p => validCoord(p[0], p[1]))) return;
+            const isClosed = st.closedZones.includes(d.name);
+            const col = isClosed ? '#dc2626' : pal[idx % pal.length];
+            window.L.polygon(pts, { color: col, weight: 1.8, dashArray: '4,4', fillColor: col, fillOpacity: 0.09, interactive: false })
+              .addTo(dispatchOverlayLayer)
+              .bindTooltip(esc(d.name) + ' · ' + fmt(d.fee || 8), { permanent: true, direction: 'center', className: 'hq-zone-tip' });
+          });
+        }
+
+        if (ml.bi) {
+          dists.forEach(d => {
+            if (!validCoord(d.lat, d.lng)) return;
+            const key = d.name.split(' ')[0].toLowerCase();
+            const dOrds = cityOrders().filter(o => (o.address || '').toLowerCase().includes(key) || (o.district || '').toLowerCase().includes(key));
+            let col = '#2563eb', label = d.name;
+            if (st.mapMode === 'unmet') {
+              col = dOrds.length === 0 ? '#dc2626' : '#059669';
+              label = d.name + ' · ' + (dOrds.length === 0 ? 'Henüz talep/dükkan yok (Genişleme fırsatı)' : (dOrds.length + ' sipariş'));
+            } else if (st.mapMode === 'eta') {
+              const mins = dOrds.filter(o => o.status === 'delivered' && o.updated_at && o.created_at)
+                .map(o => Math.round((new Date(o.updated_at) - new Date(o.created_at)) / 60000)).filter(m => m >= 5 && m <= 120);
+              const eta = mins.length ? Math.round(mins.reduce((a, b) => a + b, 0) / mins.length) : 25;
+              col = eta >= 38 ? '#dc2626' : (eta >= 28 ? '#f59e0b' : '#059669');
+              label = d.name + ' · Ort. Teslimat: ' + eta + ' dk (' + (mins.length ? (mins.length + ' teslim') : 'tahmini') + ')';
+            } else {
+              const presentSecs = new Set(cityStores().map(s => s.store_type || 'restaurant'));
+              const missing = ['restaurant','bakery','market','hardware','florist'].filter(sec => !presentSecs.has(sec)).map(sec => SEC_LABELS[sec]);
+              col = missing.length >= 2 ? '#f59e0b' : '#4f46e5';
+              label = d.name + (missing.length ? (' · Eksik: ' + missing.join(', ')) : ' · Tüm sektörler mevcut');
+            }
+            window.L.circle([Number(d.lat), Number(d.lng)], { radius: 420, color: col, fillColor: col, fillOpacity: 0.18, weight: 1.5 })
+              .addTo(dispatchOverlayLayer).bindPopup('<b>' + esc(label) + '</b>');
+          });
+          (st.cms.hotspots || []).forEach((h, hi) => {
+            if (h && validCoord(h.lat, h.lng)) {
+              window.L.circleMarker([Number(h.lat), Number(h.lng)], { radius: 8, color: '#fff', weight: 2, fillColor: '#10b981', fillOpacity: 1 })
+                .addTo(dispatchOverlayLayer).bindPopup('<b>Hotspot:</b> ' + esc(h.name) + '<br/><button type="button" class="btn del" style="height:24px;font-size:10.5px;margin-top:5px;" data-del-hs="' + hi + '">Kaldır</button>');
+            }
+          });
+          (st.pricing.roadClosures || []).forEach((r, ri) => {
+            if (r && validCoord(r.lat, r.lng)) {
+              window.L.circle([Number(r.lat), Number(r.lng)], { radius: 220, color: '#dc2626', fillColor: '#dc2626', fillOpacity: 0.35, weight: 2 })
+                .addTo(dispatchOverlayLayer).bindPopup('<b>Kapalı Yol:</b> ' + esc(r.name) + '<br/><button type="button" class="btn del" style="height:24px;font-size:10.5px;margin-top:5px;" data-del-rc="' + ri + '">Kaldır</button>');
+            }
+          });
+        }
+
+        if (ml.stores) {
+          const filteredStores = cityStores().filter(s => {
+            const isOpen = s.is_open !== false && !isStoreSuspended(s);
+            if (st.mapStoreFilter === 'open' && !isOpen) return false;
+            if (st.mapStoreFilter === 'closed' && isOpen) return false;
+            if (st.mapSectorFilter !== 'ALL' && (s.store_type || 'restaurant') !== st.mapSectorFilter) return false;
+            return true;
+          });
+          filteredStores.forEach((s, idx) => {
+            const hasReal = validCoord(s.lat, s.lng);
+            const lat = hasReal ? Number(s.lat) : (center.lat + (idx % 4 - 1.5) * 0.005);
+            const lng = hasReal ? Number(s.lng) : (center.lng + (Math.floor(idx / 4) - 1) * 0.007);
+            const isOpen = s.is_open !== false && !isStoreSuspended(s);
+            const susp = isStoreSuspended(s), gr = computeStoreGrade(s);
+            const stLbl = susp ? 'Askıda' : (isOpen ? 'Açık' : 'Kapalı');
+            const stCol = susp ? '#dc2626' : (isOpen ? '#059669' : '#6b7280');
+            const popupHtml =
+              '<div style="min-width:190px;font-family:inherit;line-height:1.4;">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><b>' + esc(s.name) + '</b><span style="font-size:10.5px;font-weight:700;color:' + stCol + ';">● ' + stLbl + '</span></div>' +
+                '<div style="font-size:11.5px;color:#6b7280;margin-top:2px;">' + esc(SEC_LABELS[s.store_type] || 'Restoran') + ' · Karne ' + gr.letter + ' (' + gr.score + ')' + (!hasReal ? ' · Tahmini konum' : '') + '</div>' +
+                '<div style="font-size:11.5px;margin-top:4px;">Saat: ' + esc(s.hours || '09:00–22:00') + '<br/>Tel: ' + esc(s.phone || '—') + '</div>' +
+                '<div style="display:flex;gap:5px;margin-top:7px;">' +
+                  '<button type="button" class="btn" style="height:25px;font-size:11px;padding:0 8px;" data-xray-st="' + esc(s.id) + '">Röntgen 360°</button>' +
+                  '<button type="button" class="btn blue" style="height:25px;font-size:11px;padding:0 8px;" data-manage-st="' + esc(s.id) + '">Yönet</button>' +
+                '</div>' +
+              '</div>';
+            window.L.circleMarker([lat, lng], { radius: 8, color:'#fff', weight:2, fillColor: isOpen ? '#2563eb' : '#9ca3af', fillOpacity:0.95 })
+              .addTo(dispatchOverlayLayer).bindPopup(popupHtml);
+          });
+        }
+
+        if (ml.ops) {
+          cityCouriers().filter(c => c.active !== false).forEach((c, idx) => {
+            const tm = (st.courierTelemetry && st.courierTelemetry[c.name]) || {};
+            const lat = validCoord(tm.lat, tm.lng) ? Number(tm.lat) : (validCoord(c.lat, c.lng) ? Number(c.lat) : (center.lat + 0.003 * (idx + 1)));
+            const lng = validCoord(tm.lat, tm.lng) ? Number(tm.lng) : (validCoord(c.lat, c.lng) ? Number(c.lng) : (center.lng - 0.004 * (idx + 1)));
+            const load = st.orders.filter(o => ['preparing','onway'].includes(o.status) && o.courier_name === c.name).length;
+            window.L.circleMarker([lat, lng], { radius: 9, color:'#fff', weight:2, fillColor:'#059669', fillOpacity:1 })
+              .addTo(dispatchOverlayLayer).bindPopup('<b>Kurye: ' + esc(c.name) + '</b><br/>' + esc(fmtVehicle(c.vehicle)) + ' · Yük: ' + load + '/' + Number(c.maxCap||3) + ' · Skor: ' + computeCourierScore(c).prio);
+          });
+          cityOrders().filter(o => ['new','accepted','preparing','onway'].includes(o.status) && isDispatchableOrder(o)).forEach((o, idx) => {
+            const lat = validCoord(o.lat, o.lng) ? Number(o.lat) : (center.lat - 0.0045 * ((idx % 5) + 1));
+            const lng = validCoord(o.lat, o.lng) ? Number(o.lng) : (center.lng + 0.0045 * ((idx % 4) + 1));
+            window.L.circleMarker([lat, lng], { radius: 8, color:'#fff', weight:2, fillColor: !o.courier_name ? '#dc2626' : '#f59e0b', fillOpacity:0.95 })
+              .addTo(dispatchOverlayLayer).bindPopup('<b>#' + esc(o.code) + '</b> (' + fmt(o.total) + ')<br/>' + esc(o.store_name || '') + '<br/>Kurye: <b>' + esc(o.courier_name || 'Atanmadı') + '</b>');
+          });
+        }
+      }
+
       async function initDispatchMap() {
         const box = $('hqDispatchMap'); if (!box) return;
         const dists = activeDistricts();
         const c0 = dists[0] || { lat: 39.5108, lng: 54.3671 };
         const center = validCoord(c0.lat, c0.lng) ? { lat: Number(c0.lat), lng: Number(c0.lng) } : { lat: 39.5108, lng: 54.3671 };
-        const ml = st.mapLayers || { stores:true, ops:true, zones:true, bi:false };
+        const savedView = st.dispatchMapView;
         try {
           await ensureLeaflet();
-          if (dispatchMap) { try { dispatchMap.remove(); } catch {} dispatchMap = null; }
+          if (dispatchMap && dispatchMap.getContainer && dispatchMap.getContainer() === box) {
+            refreshDispatchMapOverlays();
+            return;
+          }
+          if (dispatchMap) { try { dispatchMap.remove(); } catch {} dispatchMap = null; dispatchOverlayLayer = null; }
           dispatchMap = window.L.map(box, {
-            fadeAnimation: !st.lowDataMode,
+            fadeAnimation: false,
             zoomAnimation: !st.lowDataMode,
             markerZoomAnimation: !st.lowDataMode
-          }).setView([center.lat, center.lng], 13);
+          }).setView([savedView ? savedView.lat : center.lat, savedView ? savedView.lng : center.lng], savedView ? savedView.zoom : 13);
 
           const url = st.dark ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png' : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
           window.L.tileLayer(url, { maxZoom: st.lowDataMode ? 16 : 18, updateWhenIdle: true, keepBuffer: st.lowDataMode ? 1 : 2, attribution: '© OSM' }).addTo(dispatchMap);
+          dispatchOverlayLayer = window.L.layerGroup().addTo(dispatchMap);
 
-          if (ml.zones) {
-            const pal = ['#2563eb','#7c3aed','#d97706','#0891b2','#db2777','#4f46e5'];
-            dists.forEach((d, idx) => {
-              const pts = getZonePoints(d);
-              if (!pts || !pts.every(p => validCoord(p[0], p[1]))) return;
-              const isClosed = st.closedZones.includes(d.name);
-              const col = isClosed ? '#dc2626' : pal[idx % pal.length];
-              window.L.polygon(pts, { color: col, weight: 1.8, dashArray: '4,4', fillColor: col, fillOpacity: 0.09, interactive: false })
-                .addTo(dispatchMap)
-                .bindTooltip(esc(d.name) + ' · ' + fmt(d.fee || 8), { permanent: true, direction: 'center', className: 'hq-zone-tip' });
-            });
-          }
+          dispatchMap.on('moveend', () => {
+            if (!dispatchMap) return;
+            const c = dispatchMap.getCenter();
+            st.dispatchMapView = { lat: c.lat, lng: c.lng, zoom: dispatchMap.getZoom() };
+          });
 
-          if (ml.bi) {
-            dists.forEach((d, idx) => {
-              if (!validCoord(d.lat, d.lng)) return;
-              const key = d.name.split(' ')[0].toLowerCase();
-              const dOrds = cityOrders().filter(o => (o.address || '').toLowerCase().includes(key) || (o.district || '').toLowerCase().includes(key));
-              let col = '#2563eb', label = d.name;
-              if (st.mapMode === 'unmet') {
-                col = dOrds.length === 0 ? '#dc2626' : '#059669';
-                label = d.name + ' · ' + (dOrds.length === 0 ? 'Henüz talep/dükkan yok (Genişleme fırsatı)' : (dOrds.length + ' sipariş'));
-              } else if (st.mapMode === 'eta') {
-                const mins = dOrds.filter(o => o.status === 'delivered' && o.updated_at && o.created_at)
-                  .map(o => Math.round((new Date(o.updated_at) - new Date(o.created_at)) / 60000)).filter(m => m >= 5 && m <= 120);
-                const eta = mins.length ? Math.round(mins.reduce((a, b) => a + b, 0) / mins.length) : 25;
-                col = eta >= 38 ? '#dc2626' : (eta >= 28 ? '#f59e0b' : '#059669');
-                label = d.name + ' · Ort. Teslimat: ' + eta + ' dk (' + (mins.length ? (mins.length + ' teslim') : 'tahmini') + ')';
-              } else {
-                const presentSecs = new Set(cityStores().map(s => s.store_type || 'restaurant'));
-                const missing = ['restaurant','bakery','market','hardware','florist'].filter(sec => !presentSecs.has(sec)).map(sec => SEC_LABELS[sec]);
-                col = missing.length >= 2 ? '#f59e0b' : '#4f46e5';
-                label = d.name + (missing.length ? (' · Eksik: ' + missing.join(', ')) : ' · Tüm sektörler mevcut');
-              }
-              window.L.circle([Number(d.lat), Number(d.lng)], { radius: 420, color: col, fillColor: col, fillOpacity: 0.18, weight: 1.5 })
-                .addTo(dispatchMap).bindPopup('<b>' + esc(label) + '</b>');
-            });
-            (st.cms.hotspots || []).forEach((h, hi) => {
-              if (h && validCoord(h.lat, h.lng)) {
-                window.L.circleMarker([Number(h.lat), Number(h.lng)], { radius: 8, color: '#fff', weight: 2, fillColor: '#10b981', fillOpacity: 1 })
-                  .addTo(dispatchMap).bindPopup('<b>Hotspot:</b> ' + esc(h.name) + '<br/><button type="button" class="btn del" style="height:24px;font-size:10.5px;margin-top:5px;" data-del-hs="' + hi + '">Kaldır</button>');
-              }
-            });
-            (st.pricing.roadClosures || []).forEach((r, ri) => {
-              if (r && validCoord(r.lat, r.lng)) {
-                window.L.circle([Number(r.lat), Number(r.lng)], { radius: 220, color: '#dc2626', fillColor: '#dc2626', fillOpacity: 0.35, weight: 2 })
-                  .addTo(dispatchMap).bindPopup('<b>Kapalı Yol:</b> ' + esc(r.name) + '<br/><button type="button" class="btn del" style="height:24px;font-size:10.5px;margin-top:5px;" data-del-rc="' + ri + '">Kaldır</button>');
-              }
-            });
-            dispatchMap.on('click', ev => {
-              if (st.mapDrawMode === 'hotspot') {
-                openPromptModal('Yeni Kurye Bekleme Noktası', 'Hotspot Adı', st.activeCity + ' Bekleme Noktası', 'Örn: Merkez Meydan', nm => {
-                  st.cms.hotspots = st.cms.hotspots || [];
-                  st.cms.hotspots.push({ name: nm, lat: +ev.latlng.lat.toFixed(5), lng: +ev.latlng.lng.toFixed(5) });
-                  saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); st.mapDrawMode = 'none'; notifyAll(); toast('Hotspot haritaya eklendi'); render();
-                });
-              } else if (st.mapDrawMode === 'road') {
-                openPromptModal('Kapalı Yol / Etkinlik Alanı', 'Bölge Adı', 'Yol Çalışması (+10 dk ETA)', 'Örn: Magtymguly Caddesi', nm => {
-                  st.pricing.roadClosures = st.pricing.roadClosures || [];
-                  st.pricing.roadClosures.push({ name: nm, lat: +ev.latlng.lat.toFixed(5), lng: +ev.latlng.lng.toFixed(5) });
-                  saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing); st.mapDrawMode = 'none'; notifyAll(); toast('Kapalı yol haritaya çizildi'); render();
-                });
-              }
-            });
-          }
+          dispatchMap.on('click', ev => {
+            const ml = st.mapLayers || {};
+            if (!ml.bi) return;
+            if (st.mapDrawMode === 'hotspot') {
+              openPromptModal('Yeni Kurye Bekleme Noktası', 'Hotspot Adı', st.activeCity + ' Bekleme Noktası', 'Örn: Merkez Meydan', nm => {
+                st.cms.hotspots = st.cms.hotspots || [];
+                st.cms.hotspots.push({ name: nm, lat: +ev.latlng.lat.toFixed(5), lng: +ev.latlng.lng.toFixed(5) });
+                saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); st.mapDrawMode = 'none'; notifyAll(); toast('Hotspot haritaya eklendi'); refreshDispatchMapOverlays();
+              });
+            } else if (st.mapDrawMode === 'road') {
+              openPromptModal('Kapalı Yol / Etkinlik Alanı', 'Bölge Adı', 'Yol Çalışması (+10 dk ETA)', 'Örn: Magtymguly Caddesi', nm => {
+                st.pricing.roadClosures = st.pricing.roadClosures || [];
+                st.pricing.roadClosures.push({ name: nm, lat: +ev.latlng.lat.toFixed(5), lng: +ev.latlng.lng.toFixed(5) });
+                saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing); st.mapDrawMode = 'none'; notifyAll(); toast('Kapalı yol haritaya çizildi'); refreshDispatchMapOverlays();
+              });
+            }
+          });
 
-          if (ml.stores) {
-            const filteredStores = cityStores().filter(s => {
-              const isOpen = s.is_open !== false && !isStoreSuspended(s);
-              if (st.mapStoreFilter === 'open' && !isOpen) return false;
-              if (st.mapStoreFilter === 'closed' && isOpen) return false;
-              if (st.mapSectorFilter !== 'ALL' && (s.store_type || 'restaurant') !== st.mapSectorFilter) return false;
-              return true;
-            });
-            filteredStores.forEach((s, idx) => {
-              const hasReal = validCoord(s.lat, s.lng);
-              const lat = hasReal ? Number(s.lat) : (center.lat + (idx % 4 - 1.5) * 0.005);
-              const lng = hasReal ? Number(s.lng) : (center.lng + (Math.floor(idx / 4) - 1) * 0.007);
-              const isOpen = s.is_open !== false && !isStoreSuspended(s);
-              const susp = isStoreSuspended(s), gr = computeStoreGrade(s);
-              const stLbl = susp ? 'Askıda' : (isOpen ? 'Açık' : 'Kapalı');
-              const stCol = susp ? '#dc2626' : (isOpen ? '#059669' : '#6b7280');
-              const popupHtml =
-                '<div style="min-width:190px;font-family:inherit;line-height:1.4;">' +
-                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;"><b>' + esc(s.name) + '</b><span style="font-size:10.5px;font-weight:700;color:' + stCol + ';">● ' + stLbl + '</span></div>' +
-                  '<div style="font-size:11.5px;color:#6b7280;margin-top:2px;">' + esc(SEC_LABELS[s.store_type] || 'Restoran') + ' · Karne ' + gr.letter + ' (' + gr.score + ')' + (!hasReal ? ' · Tahmini konum' : '') + '</div>' +
-                  '<div style="font-size:11.5px;margin-top:4px;">Saat: ' + esc(s.hours || '09:00–22:00') + '<br/>Tel: ' + esc(s.phone || '—') + '</div>' +
-                  '<div style="display:flex;gap:5px;margin-top:7px;">' +
-                    '<button type="button" class="btn" style="height:25px;font-size:11px;padding:0 8px;" data-xray-st="' + esc(s.id) + '">Röntgen 360°</button>' +
-                    '<button type="button" class="btn blue" style="height:25px;font-size:11px;padding:0 8px;" data-manage-st="' + esc(s.id) + '">Yönet</button>' +
-                  '</div>' +
-                '</div>';
-              window.L.circleMarker([lat, lng], { radius: 8, color:'#fff', weight:2, fillColor: isOpen ? '#2563eb' : '#9ca3af', fillOpacity:0.95 })
-                .addTo(dispatchMap).bindPopup(popupHtml);
-            });
-          }
-
-          if (ml.ops) {
-            cityCouriers().filter(c => c.active !== false).forEach((c, idx) => {
-              const tm = (st.courierTelemetry && st.courierTelemetry[c.name]) || {};
-              const lat = validCoord(tm.lat, tm.lng) ? Number(tm.lat) : (validCoord(c.lat, c.lng) ? Number(c.lat) : (center.lat + 0.003 * (idx + 1)));
-              const lng = validCoord(tm.lat, tm.lng) ? Number(tm.lng) : (validCoord(c.lat, c.lng) ? Number(c.lng) : (center.lng - 0.004 * (idx + 1)));
-              const load = st.orders.filter(o => ['preparing','onway'].includes(o.status) && o.courier_name === c.name).length;
-              window.L.circleMarker([lat, lng], { radius: 9, color:'#fff', weight:2, fillColor:'#059669', fillOpacity:1 })
-                .addTo(dispatchMap).bindPopup('<b>Kurye: ' + esc(c.name) + '</b><br/>' + esc(fmtVehicle(c.vehicle)) + ' · Yük: ' + load + '/' + Number(c.maxCap||3) + ' · Skor: ' + computeCourierScore(c).prio);
-            });
-            cityOrders().filter(o => ['new','accepted','preparing','onway'].includes(o.status) && isDispatchableOrder(o)).forEach((o, idx) => {
-              const lat = validCoord(o.lat, o.lng) ? Number(o.lat) : (center.lat - 0.0045 * ((idx % 5) + 1));
-              const lng = validCoord(o.lat, o.lng) ? Number(o.lng) : (center.lng + 0.0045 * ((idx % 4) + 1));
-              window.L.circleMarker([lat, lng], { radius: 8, color:'#fff', weight:2, fillColor: !o.courier_name ? '#dc2626' : '#f59e0b', fillOpacity:0.95 })
-                .addTo(dispatchMap).bindPopup('<b>#' + esc(o.code) + '</b> (' + fmt(o.total) + ')<br/>' + esc(o.store_name || '') + '<br/>Kurye: <b>' + esc(o.courier_name || 'Atanmadı') + '</b>');
-            });
-          }
+          refreshDispatchMapOverlays();
 
           dispatchMap.on('popupopen', ev => {
             const node = ev.popup && ev.popup.getElement() && ev.popup.getElement().querySelector('.leaflet-popup-content');
@@ -3109,9 +3166,9 @@
               const mBtn = pe.target.closest('[data-manage-st]');
               if (mBtn) { openStoreManageModal(mBtn.getAttribute('data-manage-st')); return; }
               const hsBtn = pe.target.closest('[data-del-hs]');
-              if (hsBtn) { st.cms.hotspots.splice(+hsBtn.getAttribute('data-del-hs'), 1); saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); toast('Hotspot kaldırıldı'); render(); return; }
+              if (hsBtn) { st.cms.hotspots.splice(+hsBtn.getAttribute('data-del-hs'), 1); saveJSON(K.CMS, st.cms); bridgePublish('cms', st.cms); toast('Hotspot kaldırıldı'); refreshDispatchMapOverlays(); return; }
               const rcBtn = pe.target.closest('[data-del-rc]');
-              if (rcBtn) { st.pricing.roadClosures.splice(+rcBtn.getAttribute('data-del-rc'), 1); saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing); toast('Kapalı yol kaldırıldı'); render(); return; }
+              if (rcBtn) { st.pricing.roadClosures.splice(+rcBtn.getAttribute('data-del-rc'), 1); saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing); toast('Kapalı yol kaldırıldı'); refreshDispatchMapOverlays(); return; }
             });
           });
 
@@ -3793,6 +3850,144 @@
         return 'approved';
       }
 
+      function getPendingCashHandovers() {
+        return (st.cashHandovers || []).filter(h =>
+          h && h.status === 'pending' &&
+          (st.activeCity === 'ALL' || !h.city || String(h.city).toLowerCase() === st.activeCity.toLowerCase())
+        );
+      }
+
+      function buildCourierCashboxRows() {
+        const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+        const dayStartMs = d0.getTime();
+        const now = Date.now();
+        return cityCouriers().map(c => {
+          const cid = String(c.id);
+          const zeroAt = Number((st.shiftZeros || {})[cid] || 0);
+          const sinceMs = Math.max(dayStartMs, zeroAt);
+          const delivs = st.orders.filter(o => o.status === 'delivered' && isDispatchableOrder(o) && o.courier_name === c.name && orderTs(o) >= sinceMs);
+          const cashDelivs = delivs.filter(o => o.pay_method !== 'card');
+          const systemCash = +cashDelivs.reduce((s, o) => s + Number(o.total || 0), 0).toFixed(2);
+          const pendingReq = (st.cashHandovers || []).find(h => String(h.courierId) === cid && h.status === 'pending') || null;
+          const rawCode = (st.handoverCodes || {})[cid] || null;
+          const activeCode = (rawCode && !rawCode.used && (!rawCode.expiresAt || now <= Number(rawCode.expiresAt))) ? rawCode : null;
+          return { c, cid, delivCnt: delivs.length, cashCnt: cashDelivs.length, systemCash, pendingReq, activeCode, zeroAt };
+        });
+      }
+
+      function approveCashHandovers(targetIds) {
+        const pend = getPendingCashHandovers();
+        const idSet = targetIds === 'ALL' ? new Set(pend.map(h => h.id)) : new Set([String(targetIds)]);
+        const targets = pend.filter(h => idSet.has(h.id));
+        if (!targets.length) { toast('Onaylanacak bekleyen talep yok'); return; }
+        const now = Date.now();
+        const actor = st.user?.name || 'Admin';
+        const nextZeros = { ...(st.shiftZeros || {}) };
+        let sumAmt = 0;
+        st.cashHandovers = (st.cashHandovers || []).map(h => {
+          if (!idSet.has(h.id) || h.status !== 'pending') return h;
+          sumAmt += Number(h.amount || 0);
+          if (h.courierId) nextZeros[String(h.courierId)] = now;
+          return { ...h, status: 'approved', approvedAt: now, approvedBy: actor };
+        });
+        st.shiftZeros = nextZeros;
+        saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
+        saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros);
+        bridgePublish('courier_cash_handovers', st.cashHandovers);
+        bridgePublish('courier_shift_zeros', st.shiftZeros);
+        addAudit('Nakit Teslim Onayı', targets.length + ' kurye talebi onaylandı (' + fmt(sumAmt) + ')');
+        toast(targets.length + ' kurye nakit teslimi onaylandı • ' + fmt(sumAmt));
+        render();
+      }
+
+      function rejectCashHandover(hid) {
+        const now = Date.now();
+        const actor = st.user?.name || 'Admin';
+        st.cashHandovers = (st.cashHandovers || []).map(h => h.id === hid ? { ...h, status: 'rejected', approvedAt: now, approvedBy: actor } : h);
+        saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
+        bridgePublish('courier_cash_handovers', st.cashHandovers);
+        addAudit('Nakit Teslim Reddi', 'Talep ' + hid + ' reddedildi');
+        toast('Nakit teslim talebi reddedildi');
+        render();
+      }
+
+      function generateCourierHandoverCode(cid) {
+        const c = (st.couriers || []).find(x => String(x.id) === String(cid));
+        if (!c) return;
+        const now = Date.now();
+        const code = String(Math.floor(100000 + Math.random() * 900000));
+        st.handoverCodes = {
+          ...(st.handoverCodes || {}),
+          [String(cid)]: {
+            code,
+            courierName: c.name,
+            ts: now,
+            expiresAt: now + 2 * 3600000,
+            used: false,
+            usedAt: 0,
+            createdBy: st.user?.name || 'Admin'
+          }
+        };
+        saveJSON('sarga_hq_handover_codes_v5', st.handoverCodes);
+        bridgePublish('courier_handover_codes', st.handoverCodes);
+        try { navigator.clipboard.writeText(code); } catch {}
+        addAudit('Özel Teslim Kodu', c.name + ' için tek kullanımlık kod üretildi');
+        toast(c.name + ' için özel kod: ' + code + ' (2 saat geçerli, kopyalandı)');
+        render();
+      }
+
+      function settleCouriersDirectly(targetCid) {
+        const rows = buildCourierCashboxRows();
+        const targets = targetCid === 'ALL'
+          ? rows.filter(r => r.systemCash > 0 || r.pendingReq || r.delivCnt > 0)
+          : rows.filter(r => r.cid === String(targetCid));
+        if (!targets.length) { toast('Teslim alınacak açık kasa bulunmuyor'); return; }
+        const now = Date.now();
+        const actor = st.user?.name || 'Admin';
+        const nextZeros = { ...(st.shiftZeros || {}) };
+        const tIds = new Set(targets.map(r => r.cid));
+        const newEntries = [];
+        let sumAmt = 0;
+        targets.forEach(r => {
+          const amt = r.pendingReq ? Number(r.pendingReq.amount || 0) : r.systemCash;
+          sumAmt += amt;
+          nextZeros[r.cid] = now;
+          if (!r.pendingReq) {
+            newEntries.push({
+              id: 'ch_' + now + '_' + Math.random().toString(36).slice(2, 6),
+              courierId: r.cid,
+              courierName: r.c.name,
+              phone: r.c.phone || '',
+              city: r.c.city || 'Balkanabat',
+              storeId: '',
+              storeName: '',
+              amount: +Number(amt).toFixed(2),
+              grossCash: +Number(amt).toFixed(2),
+              storePaid: 0,
+              deliveredCount: r.delivCnt,
+              code: 'KT-' + String(Math.floor(100000 + Math.random() * 900000)),
+              status: 'approved',
+              method: targetCid === 'ALL' ? 'bulk_admin' : 'direct_admin',
+              ts: now,
+              approvedAt: now,
+              approvedBy: actor
+            });
+          }
+        });
+        st.cashHandovers = [
+          ...newEntries,
+          ...(st.cashHandovers || []).map(h => (h.status === 'pending' && tIds.has(String(h.courierId))) ? { ...h, status: 'approved', approvedAt: now, approvedBy: actor } : h)
+        ].slice(0, 250);
+        st.shiftZeros = nextZeros;
+        saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
+        saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros);
+        bridgePublish('courier_cash_handovers', st.cashHandovers);
+        bridgePublish('courier_shift_zeros', st.shiftZeros);
+        addAudit(targetCid === 'ALL' ? 'Toplu Kasa Teslimi' : 'Kurye Kasa Teslimi', targets.length + ' kurye sıfırlandı (' + fmt(sumAmt) + ')');
+        toast(targets.length + ' kurye kasası teslim alındı ve sıfırlandı • ' + fmt(sumAmt));
+        render();
+      }
+
       function renderFleet() {
         if (st.fleetSub === 'hotspots') st.fleetSub = 'live';
         const cCrs = cityCouriers();
@@ -3801,25 +3996,110 @@
         const pendStCrs = cityStCrs.filter(c => getStoreCourierApprovalState(c) === 'pending');
         const cityCands = (st.candidates || []).filter(cd => st.activeCity === 'ALL' || !cd.city || cd.city.toLowerCase() === st.activeCity.toLowerCase());
         const openCands = cityCands.filter(cd => { const ds = getCandDerivedStage(cd); return ds === 'pending' || ds === 'ready'; });
+        const pendHandovers = getPendingCashHandovers();
 
-        const rightBtn = st.fleetSub === 'payroll'
-          ? '<div style="display:flex;gap:6px;"><button type="button" class="btn" id="exportPayrollCsvBtn">' + ico('dl','ic-sm') + ' CSV</button><button type="button" class="btn blue" id="printPayrollPdfBtn">PDF</button></div>'
-          : (st.fleetSub === 'candidates'
-            ? '<button type="button" class="btn pri" id="openNewCandBtn">' + ico('plus','ic-sm') + ' Yeni Başvuru Ekle</button>'
-            : (st.fleetSub === 'zones'
-              ? '<div style="display:flex;gap:6px;align-items:center;">' +
-                  '<button type="button" class="btn ' + (st.zoneLocked ? 'warn' : 'ok') + '" id="zToggleLockBtn">' + ico('lock','ic-sm') + (st.zoneLocked ? ' Kilitli · Düzenlemeyi Aç' : ' Düzenleme Açık · Kilitle') + '</button>' +
-                  '<button type="button" class="btn pri" id="zNewResetBtn"' + (st.zoneLocked ? ' disabled style="opacity:.48;cursor:not-allowed;" title="Önce düzenleme kilidini açın"' : '') + '>' + ico('plus','ic-sm') + ' Yeni Bölge</button>' +
-                '</div>'
-              : (st.fleetSub === 'live' ? '<button type="button" class="btn pri" id="openNewCrBtn">' + ico('plus','ic-sm') + ' Kurye Ekle</button>' : '')));
+        const rightBtn = st.fleetSub === 'cashbox'
+          ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+              (pendHandovers.length ? '<button type="button" class="btn ok" id="approveAllCashHandoversBtn">' + ico('check','ic-sm') + ' Tüm Talepleri Onayla (' + pendHandovers.length + ')</button>' : '') +
+              '<button type="button" class="btn pri" id="bulkSettleAllCouriersBtn">Tüm Kasaları Toplu Teslim Al</button>' +
+            '</div>'
+          : (st.fleetSub === 'payroll'
+            ? '<div style="display:flex;gap:6px;"><button type="button" class="btn" id="exportPayrollCsvBtn">' + ico('dl','ic-sm') + ' CSV</button><button type="button" class="btn blue" id="printPayrollPdfBtn">PDF</button></div>'
+            : (st.fleetSub === 'candidates'
+              ? '<button type="button" class="btn pri" id="openNewCandBtn">' + ico('plus','ic-sm') + ' Yeni Başvuru Ekle</button>'
+              : (st.fleetSub === 'zones'
+                ? '<div style="display:flex;gap:6px;align-items:center;">' +
+                    '<button type="button" class="btn ' + (st.zoneLocked ? 'warn' : 'ok') + '" id="zToggleLockBtn">' + ico('lock','ic-sm') + (st.zoneLocked ? ' Kilitli · Düzenlemeyi Aç' : ' Düzenleme Açık · Kilitle') + '</button>' +
+                    '<button type="button" class="btn pri" id="zNewResetBtn"' + (st.zoneLocked ? ' disabled style="opacity:.48;cursor:not-allowed;" title="Önce düzenleme kilidini açın"' : '') + '>' + ico('plus','ic-sm') + ' Yeni Bölge</button>' +
+                  '</div>'
+                : (st.fleetSub === 'live' ? '<button type="button" class="btn pri" id="openNewCrBtn">' + ico('plus','ic-sm') + ' Kurye Ekle</button>' : ''))));
 
         const subBar = '<div class="toolbar"><div class="chips">' +
           '<button type="button" class="chip' + (st.fleetSub==='live'?' active':'') + '" data-flsub="live">Aktif Filo (' + cCrs.length + ')</button>' +
+          '<button type="button" class="chip' + (st.fleetSub==='cashbox'?' active':'') + '" data-flsub="cashbox">Nakit Teslim' + (pendHandovers.length ? ' (' + pendHandovers.length + ')' : '') + '</button>' +
           '<button type="button" class="chip' + (st.fleetSub==='store_cr'?' active':'') + '" data-flsub="store_cr">Dükkan Kurye Onayı' + (pendStCrs.length ? ' (' + pendStCrs.length + ')' : '') + '</button>' +
           '<button type="button" class="chip' + (st.fleetSub==='payroll'?' active':'') + '" data-flsub="payroll">Hakediş & Bordro</button>' +
           '<button type="button" class="chip' + (st.fleetSub==='candidates'?' active':'') + '" data-flsub="candidates">Başvurular' + (openCands.length ? ' (' + openCands.length + ')' : '') + '</button>' +
           '<button type="button" class="chip' + (st.fleetSub==='zones'?' active':'') + '" data-flsub="zones">Bölgeler & Harita (' + activeDistricts().length + ')</button>' +
           '</div>' + rightBtn + '</div>';
+
+        if (st.fleetSub === 'cashbox') {
+          const rows = buildCourierCashboxRows();
+          const d0 = new Date(); d0.setHours(0, 0, 0, 0);
+          const dayStartMs = d0.getTime();
+          const pendAmt = pendHandovers.reduce((s, h) => s + Number(h.amount || 0), 0);
+          const openCashRows = rows.filter(r => r.systemCash > 0 || r.pendingReq);
+          const openCashSum = rows.reduce((s, r) => s + (r.pendingReq ? Number(r.pendingReq.amount || 0) : r.systemCash), 0);
+          const todaySettled = (st.cashHandovers || []).filter(h => h.status === 'approved' && Number(h.approvedAt || h.ts || 0) >= dayStartMs && (st.activeCity === 'ALL' || !h.city || String(h.city).toLowerCase() === st.activeCity.toLowerCase()));
+          const todaySettledSum = todaySettled.reduce((s, h) => s + Number(h.amount || 0), 0);
+          const activeCodesCnt = rows.filter(r => !!r.activeCode).length;
+          const historyList = (st.cashHandovers || []).filter(h => h.status !== 'pending' && (st.activeCity === 'ALL' || !h.city || String(h.city).toLowerCase() === st.activeCity.toLowerCase())).slice(0, 25);
+          const methodLbl = m => m === 'personal_code' ? 'Özel Kod' : (m === 'bulk_admin' ? 'Toplu Teslim' : (m === 'direct_admin' ? 'Direkt Onay' : 'Kurye Talebi'));
+          const fmtHm = ts => ts ? new Date(ts).toLocaleTimeString('tr-TR', { hour:'2-digit', minute:'2-digit' }) : '—';
+          return '<div class="panel">' + subBar +
+            '<div class="kpi-grid">' +
+              '<div class="kpi"><div class="kpi-lbl">Onay Bekleyen Talep</div><div class="kpi-val ' + (pendHandovers.length?'amber':'muted') + '">' + fmt(pendAmt) + '</div><div class="kpi-sub">' + pendHandovers.length + ' kurye onay bekliyor</div></div>' +
+              '<div class="kpi"><div class="kpi-lbl">Kuryelerde Açık Nakit</div><div class="kpi-val ' + (openCashSum?'blue':'muted') + '">' + fmt(openCashSum) + '</div><div class="kpi-sub">' + openCashRows.length + ' kuryede teslim edilmemiş bakiye</div></div>' +
+              '<div class="kpi"><div class="kpi-lbl">Bugün Teslim Alınan</div><div class="kpi-val fresh">' + fmt(todaySettledSum) + '</div><div class="kpi-sub">' + todaySettled.length + ' onaylı kasa kapanışı</div></div>' +
+              '<div class="kpi"><div class="kpi-lbl">Aktif Kişiye Özel Kod</div><div class="kpi-val">' + activeCodesCnt + '</div><div class="kpi-sub">Her kuryeye ayrı tek kullanımlık kod</div></div>' +
+            '</div>' +
+            '<div style="padding:9px 12px;border-radius:10px;background:var(--soft);font-size:12px;color:var(--ink2);margin-bottom:12px;">' +
+              '<b>Merkezi Nakit Teslim Alanı:</b> Ortak sabit PIN kaldırıldı. Kuryeler kendi ekranından tek seferlik kodla teslim talebi gönderebilir veya buradan her kuryeye <b>kişiye özel 6 haneli tek kullanımlık kod</b> üretebilirsiniz. Tek tek uğraşmamak için <b>Tüm Talepleri Onayla</b> veya <b>Tüm Kasaları Toplu Teslim Al</b> tuşuyla bütün kuryelerin kasasını tek seferde kapatabilirsiniz.' +
+            '</div>' +
+            (pendHandovers.length
+              ? '<div style="margin-bottom:16px;padding:12px;border-radius:12px;border:1px solid rgba(217,119,6,.35);background:var(--amber-soft);">' +
+                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">' +
+                    '<b style="font-size:13.5px;color:var(--amber);">Onay Bekleyen Kurye Nakit Teslim Talepleri (' + pendHandovers.length + ')</b>' +
+                    '<button type="button" class="btn ok" data-app-all-handovers="1">' + ico('check','ic-sm') + ' Hepsini Toplu Onayla · ' + fmt(pendAmt) + '</button>' +
+                  '</div>' +
+                  '<div class="tbl-wrap" style="background:var(--card);"><table><thead><tr><th>Kurye</th><th>Teslim Kodu</th><th>Teslimat</th><th>Bildirilen Nakit</th><th>Saat</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
+                  pendHandovers.map(h =>
+                    '<tr>' +
+                      '<td><b>' + esc(h.courierName) + '</b><div class="meta-line">' + esc([h.phone, h.city].filter(Boolean).join(' · ')) + '</div></td>' +
+                      '<td><span class="badge blue" style="font-family:monospace;letter-spacing:.05em;">' + esc(h.code) + '</span></td>' +
+                      '<td><b>' + Number(h.deliveredCount || 0) + '</b> paket</td>' +
+                      '<td><b style="color:var(--fresh);">' + fmt(h.amount) + '</b></td>' +
+                      '<td class="meta-line">' + fmtHm(h.ts) + '</td>' +
+                      '<td style="text-align:right;"><div style="display:inline-flex;gap:6px;">' +
+                        '<button type="button" class="btn ok" data-app-handover="' + esc(h.id) + '">Onayla & Sıfırla</button>' +
+                        '<button type="button" class="btn del" data-rej-handover="' + esc(h.id) + '">Reddet</button>' +
+                      '</div></td>' +
+                    '</tr>'
+                  ).join('') +
+                  '</tbody></table></div>' +
+                '</div>'
+              : '') +
+            '<div style="font-weight:800;font-size:13.5px;margin-bottom:8px;">Aktif Kuryeler — Canlı Kasa & Kişiye Özel Tek Kullanımlık Kod</div>' +
+            '<div class="tbl-wrap" style="margin-bottom:16px;"><table><thead><tr><th>Kurye</th><th>Bugün Teslimat</th><th>Sistemdeki Nakit</th><th>Kişiye Özel Kod (1 Kullanımlık)</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
+            (rows.length ? rows.map(r => {
+              const expMin = r.activeCode && r.activeCode.expiresAt ? Math.max(1, Math.round((Number(r.activeCode.expiresAt) - Date.now()) / 60000)) : 0;
+              return '<tr>' +
+                '<td><b>' + esc(r.c.name) + '</b>' + (r.pendingReq ? ' <span class="badge warn">Talep Bekliyor</span>' : '') + '<div class="meta-line">' + esc([fmtVehicle(r.c.vehicle), r.c.phone || '', r.c.zone || ''].filter(Boolean).join(' · ')) + '</div></td>' +
+                '<td><b>' + r.delivCnt + '</b><div class="meta-line">' + r.cashCnt + ' nakit</div></td>' +
+                '<td><b style="color:' + (r.systemCash ? 'var(--amber)' : 'var(--muted)') + ';">' + fmt(r.systemCash) + '</b>' + (r.zeroAt ? '<div class="meta-line">Son sıfırlama: ' + fmtHm(r.zeroAt) + '</div>' : '') + '</td>' +
+                '<td>' + (r.activeCode
+                  ? '<span class="badge ok" style="font-family:monospace;font-size:12.5px;letter-spacing:.08em;">' + esc(r.activeCode.code) + '</span><div class="meta-line">~' + expMin + ' dk geçerli · Sadece bu kurye</div>'
+                  : '<span class="meta-line">Aktif kod yok</span>') + '</td>' +
+                '<td style="text-align:right;"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">' +
+                  '<button type="button" class="btn blue" data-gen-cr-code="' + esc(r.cid) + '">' + (r.activeCode ? 'Yeni Kod Üret' : 'Özel Kod Üret') + '</button>' +
+                  '<button type="button" class="btn ok" data-direct-settle-cr="' + esc(r.cid) + '"' + (r.systemCash <= 0 && !r.pendingReq && !r.delivCnt ? ' disabled style="opacity:.48;"' : '') + '>Teslim Al & Sıfırla</button>' +
+                '</div></td>' +
+              '</tr>';
+            }).join('') : '<tr><td colspan="5" class="empty">Bu şehirde aktif kurye bulunamadı.</td></tr>') +
+            '</tbody></table></div>' +
+            '<div style="font-weight:800;font-size:13.5px;margin-bottom:8px;">Son Nakit Teslim Geçmişi</div>' +
+            '<div class="tbl-wrap"><table><thead><tr><th>Kurye</th><th>Kod</th><th>Yöntem</th><th>Tutar</th><th>Durum & Saat</th></tr></thead><tbody>' +
+            (historyList.length ? historyList.map(h =>
+              '<tr>' +
+                '<td><b>' + esc(h.courierName) + '</b><div class="meta-line">' + esc(h.city || '') + '</div></td>' +
+                '<td><span style="font-family:monospace;font-size:12px;">' + esc(h.code || '—') + '</span></td>' +
+                '<td><span class="badge">' + esc(methodLbl(h.method)) + '</span></td>' +
+                '<td><b>' + fmt(h.amount) + '</b></td>' +
+                '<td>' + (h.status === 'approved' ? '<span class="badge ok">Onaylandı</span>' : '<span class="badge danger">Reddedildi</span>') + ' <span class="meta-line">' + esc(h.approvedBy || '') + ' · ' + fmtHm(h.approvedAt || h.ts) + '</span></td>' +
+              '</tr>'
+            ).join('') : '<tr><td colspan="5" class="empty">Henüz nakit teslim geçmişi yok.</td></tr>') +
+            '</tbody></table></div></div>';
+        }
 
         if (st.fleetSub === 'zones') {
           const dists = activeDistricts();
@@ -5451,7 +5731,7 @@
                     '<div class="field"><label>Ücretsiz Eşik</label><input id="prFreeDel" type="number" value="' + (st.pricing.freeDelivOver || 120) + '" /></div>' +
                   '</div>' +
                   '<div class="form-2"><div class="field"><label>Kurye Tabanı</label><input id="prCrBase" type="number" value="' + (st.pricing.courierBaseFee || 8) + '" /></div><div class="field"><label>Yağış Bonusu</label><input id="prCrRain" type="number" value="' + (st.pricing.courierRainBonus || 4) + '" /></div></div>' +
-                  '<div class="form-2"><div class="field"><label>Yönetici Tel</label><input id="prCrMgrPhone" value="' + esc(st.pricing.courierManagerPhone || '') + '" placeholder="+993 65 00 00 00" /></div><div class="field"><label>Kasa Sıfırlama PIN</label><input id="prShiftPin" value="' + esc(st.pricing.shiftResetPin || '1453') + '" maxlength="6" placeholder="1453" /></div></div>' +
+                  '<div class="form-2"><div class="field"><label>Yönetici Tel (Kurye SMS Özeti)</label><input id="prCrMgrPhone" value="' + esc(st.pricing.courierManagerPhone || '') + '" placeholder="+993 65 00 00 00" /></div><div class="field"><label>Nakit Teslim Kodları</label><button type="button" class="btn blue" data-nav="fleet" data-flsub="cashbox" style="height:36px;justify-content:center;">Kişiye Özel Kod & Toplu Teslim →</button></div></div>' +
                   '<div style="display:flex;justify-content:flex-end;margin-top:auto;"><button type="button" class="btn pri" id="saveDeliveryRatesBtn">Kaydet</button></div>' +
                 '</div>' +
                 '<div class="disp-card" style="min-height:0;gap:9px;">' +
@@ -8827,6 +9107,7 @@
         { t:'Müşteriler — Yorum Moderasyonu', kw:'yorum puan düşük gizle', tab:'customers', sub:['custSub','reviews'] },
         { t:'Müşteriler — Kara Liste & Fraud', kw:'engel kara liste suistimal', tab:'customers', sub:['custSub','blacklist'] },
         { t:'Filo — Aktif Kuryeler', kw:'kurye gps batarya', tab:'fleet', sub:['fleetSub','live'] },
+        { t:'Filo — Nakit Teslim & Kasa Merkezi', kw:'nakit teslim kasa kod toplu onay', tab:'fleet', sub:['fleetSub','cashbox'] },
         { t:'Filo — Dükkan Kurye Onayı', kw:'özel kurye onay', tab:'fleet', sub:['fleetSub','store_cr'] },
         { t:'Filo — Kurye Hakediş & Bordro', kw:'bordro maaş avans pdf', tab:'fleet', sub:['fleetSub','payroll'] },
         { t:'Finans — Hakediş & Ödeme', kw:'ödeme dekont dükkan', tab:'finance', sub:['finSub','payouts'] },
@@ -8888,6 +9169,7 @@
         const pendingTotal = st.products.filter(p => p.show_on_storefront === false && !p.archived).length + pendingProfileStores().length + pendingAppList().length;
         const openTixBadge = st.tickets.filter(x => x.status !== 'resolved').length;
         const pendStCrBadge = (st.storeCouriers || []).filter(c => getStoreCourierApprovalState(c) === 'pending').length;
+        const pendCashHandoversBadge = getPendingCashHandovers().length;
         const pendCrAppsBadge = (st.candidates || []).filter(cd => { const ds = getCandDerivedStage(cd); return ds !== 'hired' && ds !== 'rejected' && ds !== 'removed'; }).length;
         const isCol = document.body.classList.contains('side-collapsed');
         const colSvg = isCol
@@ -8900,7 +9182,7 @@
         const slaDelayedCnt = getSlaDelayedOrders().length;
         const unassignedCnt = getUnassignedCourierOrders().length;
         const radAlertCnt = st.telemetry.filter(x => !x.resolved).length + (st.anomalies || []).length;
-        const bellTotal = slaDelayedCnt + unassignedCnt + radAlertCnt + pendingTotal + pendStCrBadge + pendCrAppsBadge;
+        const bellTotal = slaDelayedCnt + unassignedCnt + radAlertCnt + pendingTotal + pendStCrBadge + pendCrAppsBadge + pendCashHandoversBadge;
         checkUnassignedCourierAlert();
         const isCityPaused = st.activeCity !== 'ALL' && st.pausedCities.includes(st.activeCity);
 
@@ -8922,7 +9204,7 @@
               ].filter(g => g.ids.length).map((g, gi) =>
                 '<div class="nav-grp"' + (gi===0?' style="margin-top:0;padding-top:4px;"':'') + '>' + g.lbl + '</div>' +
                 g.ids.map(id =>
-                  '<button type="button" class="nav-item' + (st.tab===id?' active':'') + '" data-nav="' + id + '" title="' + esc(navLabels[id]) + '"><span class="nav-left">' + ico(navIcons[id]) + '<span>' + navLabels[id] + '</span></span>' + (id==='stores'&&pendingTotal ? '<span class="nav-cnt alert">' + pendingTotal + '</span>' : (id==='fleet'&&pendStCrBadge ? '<span class="nav-cnt alert">' + pendStCrBadge + '</span>' : (id==='ops'&&openTixBadge ? '<span class="nav-cnt">' + openTixBadge + '</span>' : ''))) + '</button>'
+                  '<button type="button" class="nav-item' + (st.tab===id?' active':'') + '" data-nav="' + id + '" title="' + esc(navLabels[id]) + '"><span class="nav-left">' + ico(navIcons[id]) + '<span>' + navLabels[id] + '</span></span>' + (id==='stores'&&pendingTotal ? '<span class="nav-cnt alert">' + pendingTotal + '</span>' : (id==='fleet'&&(pendStCrBadge+pendCashHandoversBadge) ? '<span class="nav-cnt alert">' + (pendStCrBadge + pendCashHandoversBadge) + '</span>' : (id==='ops'&&openTixBadge ? '<span class="nav-cnt">' + openTixBadge + '</span>' : ''))) + '</button>'
                 ).join('')
               ).join('') + '</nav>' +
               '<div class="side-foot">' +
@@ -8949,6 +9231,7 @@
                       (slaDelayedCnt ? '<button type="button" class="hq-dd-item danger" id="topSlaJumpBtn"><span>SLA 40+ dk Geciken Sipariş</span><b>' + slaDelayedCnt + '</b></button>' : '') +
                       (radAlertCnt ? '<button type="button" class="hq-dd-item danger" id="topTelemetryBtn"><span>Radar & Telemetri Alarmı</span><b>' + radAlertCnt + '</b></button>' : '') +
                       (pendingTotal ? '<button type="button" class="hq-dd-item" data-nav="stores" data-ssub="' + (pendingProfileStores().length ? 'profiles' : (pendingAppList().length ? 'apps' : 'approval')) + '"><span>Bekleyen Dükkan / Ürün Onayı</span><b>' + pendingTotal + '</b></button>' : '') +
+                      (pendCashHandoversBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="cashbox"><span>Kurye Nakit Teslim Talebi</span><b>' + pendCashHandoversBadge + '</b></button>' : '') +
                       (pendStCrBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="store_cr"><span>Dükkan Özel Kurye Onayı</span><b>' + pendStCrBadge + '</b></button>' : '') +
                       (pendCrAppsBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="candidates"><span>Bekleyen Kurye Başvurusu</span><b>' + pendCrAppsBadge + '</b></button>' : '') +
                       (!bellTotal ? '<div style="padding:10px;font-size:12px;color:var(--sub);text-align:center;">Acil bildirim veya bekleyen onay yok.</div>' : '') +
@@ -9750,6 +10033,17 @@
         if (el('[data-revtab]')) { st.revSubTab = el('[data-revtab]').getAttribute('data-revtab'); render(); return; }
         if (el('#openMergeCustBtn')) { openMergeCustomerDrawer(); return; }
         if (el('[data-flsub]')) { st.fleetSub = el('[data-flsub]').getAttribute('data-flsub'); render(); return; }
+        if (el('#approveAllCashHandoversBtn') || el('[data-app-all-handovers]')) { approveCashHandovers('ALL'); return; }
+        if (el('[data-app-handover]')) { approveCashHandovers(el('[data-app-handover]').getAttribute('data-app-handover')); return; }
+        if (el('[data-rej-handover]')) { rejectCashHandover(el('[data-rej-handover]').getAttribute('data-rej-handover')); return; }
+        if (el('[data-gen-cr-code]')) { generateCourierHandoverCode(el('[data-gen-cr-code]').getAttribute('data-gen-cr-code')); return; }
+        if (el('[data-direct-settle-cr]')) { settleCouriersDirectly(el('[data-direct-settle-cr]').getAttribute('data-direct-settle-cr')); return; }
+        if (el('#bulkSettleAllCouriersBtn')) {
+          const openCnt = buildCourierCashboxRows().filter(r => r.systemCash > 0 || r.pendingReq || r.delivCnt > 0).length;
+          if (!openCnt) { toast('Teslim alınacak açık kasa bulunmuyor'); return; }
+          openZoneConfirmModal('Tüm Kasaları Toplu Teslim Al', '<b>' + openCnt + ' kuryenin</b> açık nakit kasası teslim alınmış olarak işaretlenecek ve kuryelerin ekranlarındaki zimmet otomatik sıfırlanacaktır.', 'Hepsini Teslim Al & Sıfırla', 'ok', () => settleCouriersDirectly('ALL'));
+          return;
+        }
         if (el('[data-ssub]')) { st.storeSub = el('[data-ssub]').getAttribute('data-ssub'); render(); return; }
         if (el('[data-sappsub]')) { st.storeAppSub = el('[data-sappsub]').getAttribute('data-sappsub'); render(); return; }
         if (el('[data-ststf]')) { st.storeStatusFilter = el('[data-ststf]').getAttribute('data-ststf'); render(); return; }
@@ -10025,7 +10319,6 @@
           st.pricing.courierBaseFee = Number($('prCrBase')?.value || 8);
           st.pricing.courierRainBonus = Number($('prCrRain')?.value || 4);
           st.pricing.courierManagerPhone = ($('prCrMgrPhone')?.value || '').trim();
-          st.pricing.shiftResetPin = ($('prShiftPin')?.value || '1453').trim();
           saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing);
           addAudit('Teslimat & Kurye Tarifeleri', 'Surge ' + st.pricing.surgeMult + '× · Kurye ' + fmt(st.pricing.courierBaseFee));
           toast('Teslimat ve kurye tarifeleri kaydedildi'); render(); return;
@@ -11344,7 +11637,6 @@
           st.pricing.courierRainBonus = Number($('prCrRain')?.value || 4); st.pricing.refReward = Number($('prRefRew').value || 15);
           st.pricing.refMinOrder = Number($('prRefMin').value || 40);
           st.pricing.courierManagerPhone = ($('prCrMgrPhone')?.value || '').trim();
-          st.pricing.shiftResetPin = ($('prShiftPin')?.value || '1453').trim();
           saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing);
           addAudit('Fiyatlandırma / Surge', 'Surge ' + st.pricing.surgeMult + '× • Ücretsiz >' + st.pricing.freeDelivOver);
           toast('Fiyatlandırma ve finans kuralları yayınlandı'); render(); return;
