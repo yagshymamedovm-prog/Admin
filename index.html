@@ -3425,17 +3425,28 @@
         const rng = getPayrollRange();
         const baseFee = Number(st.pricing.courierBaseFee || 8), rainB = Number(st.pricing.courierRainBonus || 4);
         const isRain = st.stores.some(s => !!s.weather_mode);
+        const now = Date.now();
         return cityCouriers().map(c => {
+          const cid = String(c.id);
+          const phKey = cleanPh(c.phone || '');
+          const zeroAt = Math.max(
+            Number((st.shiftZeros || {})[cid] || 0),
+            phKey ? Number((st.shiftZeros || {})['ph:' + phKey] || 0) : 0
+          );
           const delivs = st.orders.filter(o => o.status === 'delivered' && isDispatchableOrder(o) && o.courier_name === c.name && orderTs(o) >= rng.fromMs && orderTs(o) <= rng.toMs);
           const cashDelivs = delivs.filter(o => o.pay_method !== 'card');
+          const openCashDelivs = cashDelivs.filter(o => orderTs(o) >= zeroAt);
           const cashCnt = cashDelivs.length, cardCnt = delivs.length - cashCnt;
           const gross = delivs.length * baseFee, bonus = isRain ? delivs.length * rainB : 0;
           const earned = +(gross + bonus).toFixed(2);
-          const cashHeld = +cashDelivs.reduce((a, o) => a + getOrderDeliveryFee(o), 0).toFixed(2);
+          const cashHeld = +openCashDelivs.reduce((a, o) => a + Number(o.total || 0), 0).toFixed(2);
           const adjKey = rng.key + ':' + c.id;
           const adj = st.crAdjustments[adjKey] || { adv:0, pen:0, paid:false, paidAt:0, receipt:'' };
           const net = +(earned - Number(adj.adv || 0) - Number(adj.pen || 0) - cashHeld).toFixed(2);
-          return { c, delivs, cnt: delivs.length, cashCnt, cardCnt, gross, bonus, earned, cashHeld, codCash: cashHeld, adjKey, adv: Number(adj.adv || 0), pen: Number(adj.pen || 0), paid: !!adj.paid, paidAt: adj.paidAt || 0, receipt: adj.receipt || '', net, rng };
+          const pendingReq = (st.cashHandovers || []).find(h => h && h.status === 'pending' && (String(h.courierId) === cid || (phKey && cleanPh(h.phone || '') === phKey))) || null;
+          const rawCode = (st.handoverCodes || {})[cid] || Object.values(st.handoverCodes || {}).find(x => x && phKey && cleanPh(x.phone || '') === phKey) || null;
+          const activeCode = (rawCode && !rawCode.used && (!rawCode.expiresAt || now <= Number(rawCode.expiresAt))) ? rawCode : null;
+          return { c, cid, phKey, zeroAt, delivs, cnt: delivs.length, cashCnt, openCashCnt: openCashDelivs.length, cardCnt, gross, bonus, earned, cashHeld, codCash: cashHeld, adjKey, adv: Number(adj.adv || 0), pen: Number(adj.pen || 0), paid: !!adj.paid, paidAt: adj.paidAt || 0, receipt: adj.receipt || '', net, rng, pendingReq, activeCode };
         });
       }
 
@@ -3850,6 +3861,18 @@
         return 'approved';
       }
 
+      function publishHandoverConfigKeys(pairs) {
+        pairs.forEach(([k, v]) => bridgePublish(k, v));
+        if (st.finDemoActive || st.sandboxMode) return;
+        ensureSupabase().then(async client => {
+          if (!client || !navigator.onLine) return;
+          const nowIso = new Date().toISOString();
+          const rows = pairs.map(([key, value]) => ({ key, value, updated_at: nowIso }));
+          const res = await client.from('sarga_config').upsert(rows, { onConflict: 'key' }).catch(err => ({ error: err }));
+          if (res && res.error) toast('Bulut senkron hatası: ' + (res.error.message || 'sarga_config'));
+        });
+      }
+
       function getPendingCashHandovers() {
         return (st.cashHandovers || []).filter(h =>
           h && h.status === 'pending' &&
@@ -3858,21 +3881,10 @@
       }
 
       function buildCourierCashboxRows() {
-        const d0 = new Date(); d0.setHours(0, 0, 0, 0);
-        const dayStartMs = d0.getTime();
-        const now = Date.now();
-        return cityCouriers().map(c => {
-          const cid = String(c.id);
-          const zeroAt = Number((st.shiftZeros || {})[cid] || 0);
-          const sinceMs = Math.max(dayStartMs, zeroAt);
-          const delivs = st.orders.filter(o => o.status === 'delivered' && isDispatchableOrder(o) && o.courier_name === c.name && orderTs(o) >= sinceMs);
-          const cashDelivs = delivs.filter(o => o.pay_method !== 'card');
-          const systemCash = +cashDelivs.reduce((s, o) => s + Number(o.total || 0), 0).toFixed(2);
-          const pendingReq = (st.cashHandovers || []).find(h => String(h.courierId) === cid && h.status === 'pending') || null;
-          const rawCode = (st.handoverCodes || {})[cid] || null;
-          const activeCode = (rawCode && !rawCode.used && (!rawCode.expiresAt || now <= Number(rawCode.expiresAt))) ? rawCode : null;
-          return { c, cid, delivCnt: delivs.length, cashCnt: cashDelivs.length, systemCash, pendingReq, activeCode, zeroAt };
-        });
+        return buildCourierPayroll().map(r => ({
+          c: r.c, cid: r.cid, phKey: r.phKey, delivCnt: r.cnt, cashCnt: r.openCashCnt,
+          systemCash: r.cashHeld, pendingReq: r.pendingReq, activeCode: r.activeCode, zeroAt: r.zeroAt
+        }));
       }
 
       function approveCashHandovers(targetIds) {
@@ -3888,13 +3900,17 @@
           if (!idSet.has(h.id) || h.status !== 'pending') return h;
           sumAmt += Number(h.amount || 0);
           if (h.courierId) nextZeros[String(h.courierId)] = now;
+          const ph = cleanPh(h.phone || '');
+          if (ph) nextZeros['ph:' + ph] = now;
           return { ...h, status: 'approved', approvedAt: now, approvedBy: actor };
         });
         st.shiftZeros = nextZeros;
         saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
         saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros);
-        bridgePublish('courier_cash_handovers', st.cashHandovers);
-        bridgePublish('courier_shift_zeros', st.shiftZeros);
+        publishHandoverConfigKeys([
+          ['courier_cash_handovers', st.cashHandovers],
+          ['courier_shift_zeros', st.shiftZeros]
+        ]);
         addAudit('Nakit Teslim Onayı', targets.length + ' kurye talebi onaylandı (' + fmt(sumAmt) + ')');
         toast(targets.length + ' kurye nakit teslimi onaylandı • ' + fmt(sumAmt));
         render();
@@ -3905,7 +3921,7 @@
         const actor = st.user?.name || 'Admin';
         st.cashHandovers = (st.cashHandovers || []).map(h => h.id === hid ? { ...h, status: 'rejected', approvedAt: now, approvedBy: actor } : h);
         saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
-        bridgePublish('courier_cash_handovers', st.cashHandovers);
+        publishHandoverConfigKeys([['courier_cash_handovers', st.cashHandovers]]);
         addAudit('Nakit Teslim Reddi', 'Talep ' + hid + ' reddedildi');
         toast('Nakit teslim talebi reddedildi');
         render();
@@ -3916,11 +3932,15 @@
         if (!c) return;
         const now = Date.now();
         const code = String(Math.floor(100000 + Math.random() * 900000));
+        const ph = cleanPh(c.phone || '');
         st.handoverCodes = {
           ...(st.handoverCodes || {}),
           [String(cid)]: {
             code,
+            courierId: String(cid),
             courierName: c.name,
+            phone: c.phone || '',
+            cleanPhone: ph,
             ts: now,
             expiresAt: now + 2 * 3600000,
             used: false,
@@ -3929,7 +3949,7 @@
           }
         };
         saveJSON('sarga_hq_handover_codes_v5', st.handoverCodes);
-        bridgePublish('courier_handover_codes', st.handoverCodes);
+        publishHandoverConfigKeys([['courier_handover_codes', st.handoverCodes]]);
         try { navigator.clipboard.writeText(code); } catch {}
         addAudit('Özel Teslim Kodu', c.name + ' için tek kullanımlık kod üretildi');
         toast(c.name + ' için özel kod: ' + code + ' (2 saat geçerli, kopyalandı)');
@@ -3937,21 +3957,27 @@
       }
 
       function settleCouriersDirectly(targetCid) {
-        const rows = buildCourierCashboxRows();
+        const rows = buildCourierPayroll();
         const targets = targetCid === 'ALL'
-          ? rows.filter(r => r.systemCash > 0 || r.pendingReq || r.delivCnt > 0)
+          ? rows.filter(r => r.cashHeld > 0 || r.pendingReq || (!r.paid && Math.abs(r.net) > 0.01))
           : rows.filter(r => r.cid === String(targetCid));
-        if (!targets.length) { toast('Teslim alınacak açık kasa bulunmuyor'); return; }
+        if (!targets.length) { toast('Teslim alınacak veya kapatılacak açık kasa bulunmuyor'); return; }
         const now = Date.now();
         const actor = st.user?.name || 'Admin';
         const nextZeros = { ...(st.shiftZeros || {}) };
         const tIds = new Set(targets.map(r => r.cid));
+        const tPhs = new Set(targets.map(r => r.phKey).filter(Boolean));
         const newEntries = [];
         let sumAmt = 0;
         targets.forEach(r => {
-          const amt = r.pendingReq ? Number(r.pendingReq.amount || 0) : r.systemCash;
+          const amt = r.pendingReq ? Number(r.pendingReq.amount || 0) : r.cashHeld;
           sumAmt += amt;
           nextZeros[r.cid] = now;
+          if (r.phKey) nextZeros['ph:' + r.phKey] = now;
+          if (targetCid === 'ALL') {
+            const cur = st.crAdjustments[r.adjKey] || { adv: r.adv, pen: r.pen };
+            st.crAdjustments[r.adjKey] = { ...cur, paid: true, paidAt: now, receipt: 'Toplu Kasa Kapanışı' };
+          }
           if (!r.pendingReq) {
             newEntries.push({
               id: 'ch_' + now + '_' + Math.random().toString(36).slice(2, 6),
@@ -3964,7 +3990,7 @@
               amount: +Number(amt).toFixed(2),
               grossCash: +Number(amt).toFixed(2),
               storePaid: 0,
-              deliveredCount: r.delivCnt,
+              deliveredCount: r.cnt,
               code: 'KT-' + String(Math.floor(100000 + Math.random() * 900000)),
               status: 'approved',
               method: targetCid === 'ALL' ? 'bulk_admin' : 'direct_admin',
@@ -3976,20 +4002,25 @@
         });
         st.cashHandovers = [
           ...newEntries,
-          ...(st.cashHandovers || []).map(h => (h.status === 'pending' && tIds.has(String(h.courierId))) ? { ...h, status: 'approved', approvedAt: now, approvedBy: actor } : h)
+          ...(st.cashHandovers || []).map(h => (h.status === 'pending' && (tIds.has(String(h.courierId)) || (h.phone && tPhs.has(cleanPh(h.phone))))) ? { ...h, status: 'approved', approvedAt: now, approvedBy: actor } : h)
         ].slice(0, 250);
         st.shiftZeros = nextZeros;
+        saveJSON(K.CR_ADJ, st.crAdjustments);
         saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
         saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros);
-        bridgePublish('courier_cash_handovers', st.cashHandovers);
-        bridgePublish('courier_shift_zeros', st.shiftZeros);
-        addAudit(targetCid === 'ALL' ? 'Toplu Kasa Teslimi' : 'Kurye Kasa Teslimi', targets.length + ' kurye sıfırlandı (' + fmt(sumAmt) + ')');
+        publishHandoverConfigKeys([
+          ['cr_adjustments', st.crAdjustments],
+          ['courier_cash_handovers', st.cashHandovers],
+          ['courier_shift_zeros', st.shiftZeros]
+        ]);
+        addAudit(targetCid === 'ALL' ? 'Toplu Kasa & Bordro Kapanışı' : 'Kurye Kasa Sıfırlama', targets.length + ' kurye sıfırlandı (' + fmt(sumAmt) + ')');
         toast(targets.length + ' kurye kasası teslim alındı ve sıfırlandı • ' + fmt(sumAmt));
         render();
       }
 
       function renderFleet() {
         if (st.fleetSub === 'hotspots') st.fleetSub = 'live';
+        if (st.fleetSub === 'cashbox') st.fleetSub = 'payroll';
         const cCrs = cityCouriers();
         const citySids = new Set(cityStores().map(s => s.id));
         const cityStCrs = (st.storeCouriers || []).filter(c => st.activeCity === 'ALL' || (c.store_id && citySids.has(c.store_id)) || (!c.store_id && (!c.city || c.city.toLowerCase() === st.activeCity.toLowerCase())));
@@ -3998,108 +4029,29 @@
         const openCands = cityCands.filter(cd => { const ds = getCandDerivedStage(cd); return ds === 'pending' || ds === 'ready'; });
         const pendHandovers = getPendingCashHandovers();
 
-        const rightBtn = st.fleetSub === 'cashbox'
+        const rightBtn = st.fleetSub === 'payroll'
           ? '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-              (pendHandovers.length ? '<button type="button" class="btn ok" id="approveAllCashHandoversBtn">' + ico('check','ic-sm') + ' Tüm Talepleri Onayla (' + pendHandovers.length + ')</button>' : '') +
-              '<button type="button" class="btn pri" id="bulkSettleAllCouriersBtn">Tüm Kasaları Toplu Teslim Al</button>' +
+              (pendHandovers.length ? '<button type="button" class="btn ok" id="approveAllCashHandoversBtn">' + ico('check','ic-sm') + ' Talepleri Onayla (' + pendHandovers.length + ')</button>' : '') +
+              '<button type="button" class="btn pri" id="bulkSettleAllCouriersBtn">Tüm Kasaları Toplu Kapat</button>' +
+              '<button type="button" class="btn" id="exportPayrollCsvBtn">' + ico('dl','ic-sm') + ' CSV</button>' +
+              '<button type="button" class="btn blue" id="printPayrollPdfBtn">PDF</button>' +
             '</div>'
-          : (st.fleetSub === 'payroll'
-            ? '<div style="display:flex;gap:6px;"><button type="button" class="btn" id="exportPayrollCsvBtn">' + ico('dl','ic-sm') + ' CSV</button><button type="button" class="btn blue" id="printPayrollPdfBtn">PDF</button></div>'
-            : (st.fleetSub === 'candidates'
-              ? '<button type="button" class="btn pri" id="openNewCandBtn">' + ico('plus','ic-sm') + ' Yeni Başvuru Ekle</button>'
-              : (st.fleetSub === 'zones'
-                ? '<div style="display:flex;gap:6px;align-items:center;">' +
-                    '<button type="button" class="btn ' + (st.zoneLocked ? 'warn' : 'ok') + '" id="zToggleLockBtn">' + ico('lock','ic-sm') + (st.zoneLocked ? ' Kilitli · Düzenlemeyi Aç' : ' Düzenleme Açık · Kilitle') + '</button>' +
-                    '<button type="button" class="btn pri" id="zNewResetBtn"' + (st.zoneLocked ? ' disabled style="opacity:.48;cursor:not-allowed;" title="Önce düzenleme kilidini açın"' : '') + '>' + ico('plus','ic-sm') + ' Yeni Bölge</button>' +
-                  '</div>'
-                : (st.fleetSub === 'live' ? '<button type="button" class="btn pri" id="openNewCrBtn">' + ico('plus','ic-sm') + ' Kurye Ekle</button>' : ''))));
+          : (st.fleetSub === 'candidates'
+            ? '<button type="button" class="btn pri" id="openNewCandBtn">' + ico('plus','ic-sm') + ' Yeni Başvuru Ekle</button>'
+            : (st.fleetSub === 'zones'
+              ? '<div style="display:flex;gap:6px;align-items:center;">' +
+                  '<button type="button" class="btn ' + (st.zoneLocked ? 'warn' : 'ok') + '" id="zToggleLockBtn">' + ico('lock','ic-sm') + (st.zoneLocked ? ' Kilitli · Düzenlemeyi Aç' : ' Düzenleme Açık · Kilitle') + '</button>' +
+                  '<button type="button" class="btn pri" id="zNewResetBtn"' + (st.zoneLocked ? ' disabled style="opacity:.48;cursor:not-allowed;" title="Önce düzenleme kilidini açın"' : '') + '>' + ico('plus','ic-sm') + ' Yeni Bölge</button>' +
+                '</div>'
+              : (st.fleetSub === 'live' ? '<button type="button" class="btn pri" id="openNewCrBtn">' + ico('plus','ic-sm') + ' Kurye Ekle</button>' : '')));
 
         const subBar = '<div class="toolbar"><div class="chips">' +
           '<button type="button" class="chip' + (st.fleetSub==='live'?' active':'') + '" data-flsub="live">Aktif Filo (' + cCrs.length + ')</button>' +
-          '<button type="button" class="chip' + (st.fleetSub==='cashbox'?' active':'') + '" data-flsub="cashbox">Nakit Teslim' + (pendHandovers.length ? ' (' + pendHandovers.length + ')' : '') + '</button>' +
+          '<button type="button" class="chip' + (st.fleetSub==='payroll'?' active':'') + '" data-flsub="payroll">Bordro & Nakit Teslim' + (pendHandovers.length ? ' (' + pendHandovers.length + ')' : '') + '</button>' +
           '<button type="button" class="chip' + (st.fleetSub==='store_cr'?' active':'') + '" data-flsub="store_cr">Dükkan Kurye Onayı' + (pendStCrs.length ? ' (' + pendStCrs.length + ')' : '') + '</button>' +
-          '<button type="button" class="chip' + (st.fleetSub==='payroll'?' active':'') + '" data-flsub="payroll">Hakediş & Bordro</button>' +
           '<button type="button" class="chip' + (st.fleetSub==='candidates'?' active':'') + '" data-flsub="candidates">Başvurular' + (openCands.length ? ' (' + openCands.length + ')' : '') + '</button>' +
           '<button type="button" class="chip' + (st.fleetSub==='zones'?' active':'') + '" data-flsub="zones">Bölgeler & Harita (' + activeDistricts().length + ')</button>' +
           '</div>' + rightBtn + '</div>';
-
-        if (st.fleetSub === 'cashbox') {
-          const rows = buildCourierCashboxRows();
-          const d0 = new Date(); d0.setHours(0, 0, 0, 0);
-          const dayStartMs = d0.getTime();
-          const pendAmt = pendHandovers.reduce((s, h) => s + Number(h.amount || 0), 0);
-          const openCashRows = rows.filter(r => r.systemCash > 0 || r.pendingReq);
-          const openCashSum = rows.reduce((s, r) => s + (r.pendingReq ? Number(r.pendingReq.amount || 0) : r.systemCash), 0);
-          const todaySettled = (st.cashHandovers || []).filter(h => h.status === 'approved' && Number(h.approvedAt || h.ts || 0) >= dayStartMs && (st.activeCity === 'ALL' || !h.city || String(h.city).toLowerCase() === st.activeCity.toLowerCase()));
-          const todaySettledSum = todaySettled.reduce((s, h) => s + Number(h.amount || 0), 0);
-          const activeCodesCnt = rows.filter(r => !!r.activeCode).length;
-          const historyList = (st.cashHandovers || []).filter(h => h.status !== 'pending' && (st.activeCity === 'ALL' || !h.city || String(h.city).toLowerCase() === st.activeCity.toLowerCase())).slice(0, 25);
-          const methodLbl = m => m === 'personal_code' ? 'Özel Kod' : (m === 'bulk_admin' ? 'Toplu Teslim' : (m === 'direct_admin' ? 'Direkt Onay' : 'Kurye Talebi'));
-          const fmtHm = ts => ts ? new Date(ts).toLocaleTimeString('tr-TR', { hour:'2-digit', minute:'2-digit' }) : '—';
-          return '<div class="panel">' + subBar +
-            '<div class="kpi-grid">' +
-              '<div class="kpi"><div class="kpi-lbl">Onay Bekleyen Talep</div><div class="kpi-val ' + (pendHandovers.length?'amber':'muted') + '">' + fmt(pendAmt) + '</div><div class="kpi-sub">' + pendHandovers.length + ' kurye onay bekliyor</div></div>' +
-              '<div class="kpi"><div class="kpi-lbl">Kuryelerde Açık Nakit</div><div class="kpi-val ' + (openCashSum?'blue':'muted') + '">' + fmt(openCashSum) + '</div><div class="kpi-sub">' + openCashRows.length + ' kuryede teslim edilmemiş bakiye</div></div>' +
-              '<div class="kpi"><div class="kpi-lbl">Bugün Teslim Alınan</div><div class="kpi-val fresh">' + fmt(todaySettledSum) + '</div><div class="kpi-sub">' + todaySettled.length + ' onaylı kasa kapanışı</div></div>' +
-              '<div class="kpi"><div class="kpi-lbl">Aktif Kişiye Özel Kod</div><div class="kpi-val">' + activeCodesCnt + '</div><div class="kpi-sub">Her kuryeye ayrı tek kullanımlık kod</div></div>' +
-            '</div>' +
-            '<div style="padding:9px 12px;border-radius:10px;background:var(--soft);font-size:12px;color:var(--ink2);margin-bottom:12px;">' +
-              '<b>Merkezi Nakit Teslim Alanı:</b> Ortak sabit PIN kaldırıldı. Kuryeler kendi ekranından tek seferlik kodla teslim talebi gönderebilir veya buradan her kuryeye <b>kişiye özel 6 haneli tek kullanımlık kod</b> üretebilirsiniz. Tek tek uğraşmamak için <b>Tüm Talepleri Onayla</b> veya <b>Tüm Kasaları Toplu Teslim Al</b> tuşuyla bütün kuryelerin kasasını tek seferde kapatabilirsiniz.' +
-            '</div>' +
-            (pendHandovers.length
-              ? '<div style="margin-bottom:16px;padding:12px;border-radius:12px;border:1px solid rgba(217,119,6,.35);background:var(--amber-soft);">' +
-                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">' +
-                    '<b style="font-size:13.5px;color:var(--amber);">Onay Bekleyen Kurye Nakit Teslim Talepleri (' + pendHandovers.length + ')</b>' +
-                    '<button type="button" class="btn ok" data-app-all-handovers="1">' + ico('check','ic-sm') + ' Hepsini Toplu Onayla · ' + fmt(pendAmt) + '</button>' +
-                  '</div>' +
-                  '<div class="tbl-wrap" style="background:var(--card);"><table><thead><tr><th>Kurye</th><th>Teslim Kodu</th><th>Teslimat</th><th>Bildirilen Nakit</th><th>Saat</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
-                  pendHandovers.map(h =>
-                    '<tr>' +
-                      '<td><b>' + esc(h.courierName) + '</b><div class="meta-line">' + esc([h.phone, h.city].filter(Boolean).join(' · ')) + '</div></td>' +
-                      '<td><span class="badge blue" style="font-family:monospace;letter-spacing:.05em;">' + esc(h.code) + '</span></td>' +
-                      '<td><b>' + Number(h.deliveredCount || 0) + '</b> paket</td>' +
-                      '<td><b style="color:var(--fresh);">' + fmt(h.amount) + '</b></td>' +
-                      '<td class="meta-line">' + fmtHm(h.ts) + '</td>' +
-                      '<td style="text-align:right;"><div style="display:inline-flex;gap:6px;">' +
-                        '<button type="button" class="btn ok" data-app-handover="' + esc(h.id) + '">Onayla & Sıfırla</button>' +
-                        '<button type="button" class="btn del" data-rej-handover="' + esc(h.id) + '">Reddet</button>' +
-                      '</div></td>' +
-                    '</tr>'
-                  ).join('') +
-                  '</tbody></table></div>' +
-                '</div>'
-              : '') +
-            '<div style="font-weight:800;font-size:13.5px;margin-bottom:8px;">Aktif Kuryeler — Canlı Kasa & Kişiye Özel Tek Kullanımlık Kod</div>' +
-            '<div class="tbl-wrap" style="margin-bottom:16px;"><table><thead><tr><th>Kurye</th><th>Bugün Teslimat</th><th>Sistemdeki Nakit</th><th>Kişiye Özel Kod (1 Kullanımlık)</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
-            (rows.length ? rows.map(r => {
-              const expMin = r.activeCode && r.activeCode.expiresAt ? Math.max(1, Math.round((Number(r.activeCode.expiresAt) - Date.now()) / 60000)) : 0;
-              return '<tr>' +
-                '<td><b>' + esc(r.c.name) + '</b>' + (r.pendingReq ? ' <span class="badge warn">Talep Bekliyor</span>' : '') + '<div class="meta-line">' + esc([fmtVehicle(r.c.vehicle), r.c.phone || '', r.c.zone || ''].filter(Boolean).join(' · ')) + '</div></td>' +
-                '<td><b>' + r.delivCnt + '</b><div class="meta-line">' + r.cashCnt + ' nakit</div></td>' +
-                '<td><b style="color:' + (r.systemCash ? 'var(--amber)' : 'var(--muted)') + ';">' + fmt(r.systemCash) + '</b>' + (r.zeroAt ? '<div class="meta-line">Son sıfırlama: ' + fmtHm(r.zeroAt) + '</div>' : '') + '</td>' +
-                '<td>' + (r.activeCode
-                  ? '<span class="badge ok" style="font-family:monospace;font-size:12.5px;letter-spacing:.08em;">' + esc(r.activeCode.code) + '</span><div class="meta-line">~' + expMin + ' dk geçerli · Sadece bu kurye</div>'
-                  : '<span class="meta-line">Aktif kod yok</span>') + '</td>' +
-                '<td style="text-align:right;"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">' +
-                  '<button type="button" class="btn blue" data-gen-cr-code="' + esc(r.cid) + '">' + (r.activeCode ? 'Yeni Kod Üret' : 'Özel Kod Üret') + '</button>' +
-                  '<button type="button" class="btn ok" data-direct-settle-cr="' + esc(r.cid) + '"' + (r.systemCash <= 0 && !r.pendingReq && !r.delivCnt ? ' disabled style="opacity:.48;"' : '') + '>Teslim Al & Sıfırla</button>' +
-                '</div></td>' +
-              '</tr>';
-            }).join('') : '<tr><td colspan="5" class="empty">Bu şehirde aktif kurye bulunamadı.</td></tr>') +
-            '</tbody></table></div>' +
-            '<div style="font-weight:800;font-size:13.5px;margin-bottom:8px;">Son Nakit Teslim Geçmişi</div>' +
-            '<div class="tbl-wrap"><table><thead><tr><th>Kurye</th><th>Kod</th><th>Yöntem</th><th>Tutar</th><th>Durum & Saat</th></tr></thead><tbody>' +
-            (historyList.length ? historyList.map(h =>
-              '<tr>' +
-                '<td><b>' + esc(h.courierName) + '</b><div class="meta-line">' + esc(h.city || '') + '</div></td>' +
-                '<td><span style="font-family:monospace;font-size:12px;">' + esc(h.code || '—') + '</span></td>' +
-                '<td><span class="badge">' + esc(methodLbl(h.method)) + '</span></td>' +
-                '<td><b>' + fmt(h.amount) + '</b></td>' +
-                '<td>' + (h.status === 'approved' ? '<span class="badge ok">Onaylandı</span>' : '<span class="badge danger">Reddedildi</span>') + ' <span class="meta-line">' + esc(h.approvedBy || '') + ' · ' + fmtHm(h.approvedAt || h.ts) + '</span></td>' +
-              '</tr>'
-            ).join('') : '<tr><td colspan="5" class="empty">Henüz nakit teslim geçmişi yok.</td></tr>') +
-            '</tbody></table></div></div>';
-        }
 
         if (st.fleetSub === 'zones') {
           const dists = activeDistricts();
@@ -4241,6 +4193,11 @@
           const totFromCr = allRows.filter(r => r.net < 0).reduce((a, r) => a + Math.abs(r.net), 0);
           const totCashHeld = allRows.reduce((a, r) => a + r.cashHeld, 0);
           const totEarned = allRows.reduce((a, r) => a + r.earned, 0);
+          const activeCodesCnt = allRows.filter(r => !!r.activeCode).length;
+          const pendAmt = pendHandovers.reduce((s, h) => s + Number(h.amount || 0), 0);
+          const historyList = (st.cashHandovers || []).filter(h => h.status !== 'pending' && (st.activeCity === 'ALL' || !h.city || String(h.city).toLowerCase() === st.activeCity.toLowerCase())).slice(0, 20);
+          const methodLbl = m => m === 'personal_code' ? 'Özel Kod' : (m === 'bulk_admin' ? 'Toplu Kapanış' : (m === 'direct_admin' ? 'Direkt Onay' : (m === 'payroll' ? 'Bordro Mahsup' : 'Kurye Talebi')));
+          const fmtHm = ts => ts ? new Date(ts).toLocaleTimeString('tr-TR', { hour:'2-digit', minute:'2-digit' }) : '—';
           const todayIso = new Date().toISOString().slice(0, 10);
           const fVal = st.fleetPayFrom || new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
           const tVal = st.fleetPayTo || todayIso;
@@ -4260,41 +4217,85 @@
                     ).join('') +
                   '</div>' +
                 '</div>' +
-                '<span class="meta-line" style="margin:0;">Net Mahsup · Dönem: <b>' + esc(rng.label) + '</b></span>' +
+                '<span class="meta-line" style="margin:0;">Net Mahsup & Nakit Teslim · Dönem: <b>' + esc(rng.label) + '</b></span>' +
               '</div>' +
             '</div>' +
             '<div class="kpi-grid">' +
               '<div class="kpi"><div class="kpi-lbl">Kuryeye Ödenecek (Çıkış)</div><div class="kpi-val blue">' + fmt(totToPay) + '</div><div class="kpi-sub">Hak edişi elindeki nakdi aşanlar</div></div>' +
               '<div class="kpi"><div class="kpi-lbl">Kuryeden Alınacak (Sarga)</div><div class="kpi-val ' + (totFromCr?'fresh':'muted') + '">' + fmt(totFromCr) + '</div><div class="kpi-sub">Elindeki nakdi hak edişini aşanlar</div></div>' +
-              '<div class="kpi"><div class="kpi-lbl">Kuryelerdeki Nakit Teslimat</div><div class="kpi-val amber">' + fmt(totCashHeld) + '</div><div class="kpi-sub">Toplam hak ediş: ' + fmt(totEarned) + ' (' + allRows.reduce((a, r) => a + r.cnt, 0) + ' paket)</div></div>' +
-              '<div class="kpi"><div class="kpi-lbl">Kapatılan Kurye</div><div class="kpi-val">' + paidCnt + ' / ' + allRows.length + '</div><div class="kpi-sub">Avans/Ceza: -' + fmt(allRows.reduce((a, r) => a + r.adv + r.pen, 0)) + '</div></div>' +
+              '<div class="kpi"><div class="kpi-lbl">Kuryelerdeki Açık Nakit</div><div class="kpi-val amber">' + fmt(totCashHeld) + '</div><div class="kpi-sub">Toplam hak ediş: ' + fmt(totEarned) + ' (' + allRows.reduce((a, r) => a + r.cnt, 0) + ' paket)</div></div>' +
+              '<div class="kpi"><div class="kpi-lbl">Kapatılan / Aktif Özel Kod</div><div class="kpi-val">' + paidCnt + ' / ' + allRows.length + '</div><div class="kpi-sub">Avans/Kesinti: -' + fmt(allRows.reduce((a, r) => a + r.adv + r.pen, 0)) + ' · ' + activeCodesCnt + ' aktif kod</div></div>' +
             '</div>' +
-            '<div style="padding:8px 11px;border-radius:10px;background:var(--soft);font-size:12px;color:var(--ink2);margin-bottom:10px;">Kurye hakkından elindeki nakit ve avans/ceza düşülür; sadece net fark kapatılır.</div>' +
-            '<div class="tbl-wrap"><table><thead><tr><th>Kurye</th><th>Teslimat</th><th>Kurye Hakkı</th><th>Elindeki Nakit</th><th>Avans</th><th>Ceza</th><th>Net Bakiye</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
+            '<div style="padding:8px 11px;border-radius:10px;background:var(--soft);font-size:12px;color:var(--ink2);margin-bottom:10px;">' +
+              'Kurye hakedişinden elindeki açık nakit, avans ve kesintiler düşülür. Sabit PIN kaldırıldı: her kurye için <b>Özel Kod Üret</b> ile tek kullanımlık 6 haneli kod verebilir veya <b>Tahsil Et / Öde / Tüm Kasaları Toplu Kapat</b> ile kurye kasasını anında sıfırlayabilirsiniz.' +
+            '</div>' +
+            (pendHandovers.length
+              ? '<div style="margin-bottom:14px;padding:12px;border-radius:12px;border:1px solid rgba(217,119,6,.35);background:var(--amber-soft);">' +
+                  '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">' +
+                    '<b style="font-size:13.5px;color:var(--amber);">Onay Bekleyen Kurye Nakit Teslim Talepleri (' + pendHandovers.length + ')</b>' +
+                    '<button type="button" class="btn ok" data-app-all-handovers="1">' + ico('check','ic-sm') + ' Hepsini Toplu Onayla · ' + fmt(pendAmt) + '</button>' +
+                  '</div>' +
+                  '<div class="tbl-wrap" style="background:var(--card);"><table><thead><tr><th>Kurye</th><th>Teslim Kodu</th><th>Teslimat</th><th>Bildirilen Nakit</th><th>Saat</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
+                  pendHandovers.map(h =>
+                    '<tr>' +
+                      '<td><b>' + esc(h.courierName) + '</b><div class="meta-line">' + esc([h.phone, h.city].filter(Boolean).join(' · ')) + '</div></td>' +
+                      '<td><span class="badge blue" style="font-family:monospace;letter-spacing:.05em;">' + esc(h.code) + '</span></td>' +
+                      '<td><b>' + Number(h.deliveredCount || 0) + '</b> paket</td>' +
+                      '<td><b style="color:var(--fresh);">' + fmt(h.amount) + '</b></td>' +
+                      '<td class="meta-line">' + fmtHm(h.ts) + '</td>' +
+                      '<td style="text-align:right;"><div style="display:inline-flex;gap:6px;">' +
+                        '<button type="button" class="btn ok" data-app-handover="' + esc(h.id) + '">Onayla & Sıfırla</button>' +
+                        '<button type="button" class="btn del" data-rej-handover="' + esc(h.id) + '">Reddet</button>' +
+                      '</div></td>' +
+                    '</tr>'
+                  ).join('') +
+                  '</tbody></table></div>' +
+                '</div>'
+              : '') +
+            '<div class="tbl-wrap" style="margin-bottom:14px;"><table><thead><tr><th>Kurye</th><th>Teslimat</th><th>Hakediş</th><th>Elindeki Nakit</th><th>Avans</th><th>Kesinti</th><th>Net Bakiye</th><th>Özel Kod (1 Kullanımlık)</th><th style="text-align:right;">İşlem</th></tr></thead><tbody>' +
             (rows.length ? rows.map(r => {
               const isCollect = r.net < -0.01, isPay = r.net > 0.01;
+              const expMin = r.activeCode && r.activeCode.expiresAt ? Math.max(1, Math.round((Number(r.activeCode.expiresAt) - Date.now()) / 60000)) : 0;
               return '<tr>' +
-                '<td><b>' + esc(r.c.name) + '</b><div class="meta-line">' + esc([fmtVehicle(r.c.vehicle), r.c.phone || ''].filter(Boolean).join(' · ')) + '</div></td>' +
+                '<td><b>' + esc(r.c.name) + '</b>' + (r.pendingReq ? ' <span class="badge warn">Talep</span>' : '') + '<div class="meta-line">' + esc([fmtVehicle(r.c.vehicle), r.c.phone || ''].filter(Boolean).join(' · ')) + '</div></td>' +
                 '<td><b>' + r.cnt + '</b><div class="meta-line">' + r.cashCnt + ' nakit · ' + r.cardCnt + ' kart</div></td>' +
                 '<td><b>' + fmt(r.earned) + '</b></td>' +
-                '<td style="color:' + (r.cashHeld?'var(--amber)':'var(--muted)') + ';font-weight:' + (r.cashHeld?'650':'450') + ';">' + fmt(r.cashHeld) + '</td>' +
-                '<td><input type="number" min="0" value="' + r.adv + '" data-cr-adv="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:68px;padding:4px 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
-                '<td><input type="number" min="0" value="' + r.pen + '" data-cr-pen="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:68px;padding:4px 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
+                '<td style="color:' + (r.cashHeld?'var(--amber)':'var(--muted)') + ';font-weight:' + (r.cashHeld?'700':'450') + ';">' + fmt(r.cashHeld) + (r.zeroAt ? '<div class="meta-line">Sıfırlama: ' + fmtHm(r.zeroAt) + '</div>' : '') + '</td>' +
+                '<td><input type="number" min="0" value="' + r.adv + '" data-cr-adv="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:64px;padding:4px 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
+                '<td><input type="number" min="0" value="' + r.pen + '" data-cr-pen="' + esc(r.adjKey) + '"' + (r.paid?' disabled':'') + ' style="width:64px;padding:4px 6px;border-radius:8px;border:1px solid var(--border-hi);background:var(--soft);" /></td>' +
                 '<td>' + (isCollect
                   ? '<span class="badge ok">Sarga Alacağı</span> <b style="color:var(--fresh);margin-left:3px;">' + fmt(Math.abs(r.net)) + '</b>'
                   : (isPay
                     ? '<span class="badge blue">Kuryeye Ödenecek</span> <b style="color:var(--blue);margin-left:3px;">' + fmt(r.net) + '</b>'
                     : '<span class="badge ok">Kapalı · 0 m.</span>')) +
                   (r.paid && r.receipt ? '<div class="meta-line">' + esc(r.receipt) + '</div>' : '') + '</td>' +
-                '<td style="text-align:right;"><div style="display:inline-flex;gap:5px;">' +
+                '<td>' + (r.activeCode
+                  ? '<span class="badge ok" style="font-family:monospace;font-size:12.5px;letter-spacing:.08em;">' + esc(r.activeCode.code) + '</span><div class="meta-line">~' + expMin + ' dk · Sadece bu kurye</div>'
+                  : '<span class="meta-line">—</span>') + '</td>' +
+                '<td style="text-align:right;"><div style="display:inline-flex;gap:5px;flex-wrap:wrap;justify-content:flex-end;">' +
+                  '<button type="button" class="btn blue" data-gen-cr-code="' + esc(r.cid) + '">' + (r.activeCode ? 'Yeni Kod' : 'Kod Üret') + '</button>' +
                   '<button type="button" class="btn" data-cr-paydet="' + esc(r.c.id) + '">Detay</button>' +
                   (r.paid ? '<span class="badge ok">Kapatıldı ✓</span>'
                     : (isCollect
-                      ? '<button type="button" class="btn ok" data-cr-pay-open="' + esc(r.c.id) + '">Tahsil Et</button>'
-                      : (isPay ? '<button type="button" class="btn blue" data-cr-pay-open="' + esc(r.c.id) + '">Öde</button>' : ''))) +
+                      ? '<button type="button" class="btn ok" data-cr-pay-open="' + esc(r.c.id) + '">Tahsil Et & Sıfırla</button>'
+                      : (isPay ? '<button type="button" class="btn blue" data-cr-pay-open="' + esc(r.c.id) + '">Öde & Sıfırla</button>'
+                        : (r.cashHeld > 0 ? '<button type="button" class="btn ok" data-direct-settle-cr="' + esc(r.cid) + '">Sıfırla</button>' : '')))) +
                 '</div></td></tr>';
-            }).join('') : '<tr><td colspan="8" class="empty">Bu filtrede kurye bulunamadı.</td></tr>') +
-            '</tbody></table></div></div>';
+            }).join('') : '<tr><td colspan="9" class="empty">Bu filtrede kurye bulunamadı.</td></tr>') +
+            '</tbody></table></div>' +
+            '<details class="hq-acc"><summary><span>Son Nakit Teslim & Mutabakat Geçmişi (' + historyList.length + ')</span></summary><div class="hq-acc-body">' +
+              '<div class="tbl-wrap"><table><thead><tr><th>Kurye</th><th>Kod</th><th>Yöntem</th><th>Tutar</th><th>Durum & Saat</th></tr></thead><tbody>' +
+              (historyList.length ? historyList.map(h =>
+                '<tr>' +
+                  '<td><b>' + esc(h.courierName) + '</b><div class="meta-line">' + esc(h.city || '') + '</div></td>' +
+                  '<td><span style="font-family:monospace;font-size:12px;">' + esc(h.code || '—') + '</span></td>' +
+                  '<td><span class="badge">' + esc(methodLbl(h.method)) + '</span></td>' +
+                  '<td><b>' + fmt(h.amount) + '</b></td>' +
+                  '<td>' + (h.status === 'approved' ? '<span class="badge ok">Onaylandı</span>' : '<span class="badge danger">Reddedildi</span>') + ' <span class="meta-line">' + esc(h.approvedBy || '') + ' · ' + fmtHm(h.approvedAt || h.ts) + '</span></td>' +
+                '</tr>'
+              ).join('') : '<tr><td colspan="5" class="empty">Henüz nakit teslim geçmişi yok.</td></tr>') +
+              '</tbody></table></div>' +
+            '</div></details></div>';
         }
 
         if (st.fleetSub === 'candidates') {
@@ -5731,7 +5732,7 @@
                     '<div class="field"><label>Ücretsiz Eşik</label><input id="prFreeDel" type="number" value="' + (st.pricing.freeDelivOver || 120) + '" /></div>' +
                   '</div>' +
                   '<div class="form-2"><div class="field"><label>Kurye Tabanı</label><input id="prCrBase" type="number" value="' + (st.pricing.courierBaseFee || 8) + '" /></div><div class="field"><label>Yağış Bonusu</label><input id="prCrRain" type="number" value="' + (st.pricing.courierRainBonus || 4) + '" /></div></div>' +
-                  '<div class="form-2"><div class="field"><label>Yönetici Tel (Kurye SMS Özeti)</label><input id="prCrMgrPhone" value="' + esc(st.pricing.courierManagerPhone || '') + '" placeholder="+993 65 00 00 00" /></div><div class="field"><label>Nakit Teslim Kodları</label><button type="button" class="btn blue" data-nav="fleet" data-flsub="cashbox" style="height:36px;justify-content:center;">Kişiye Özel Kod & Toplu Teslim →</button></div></div>' +
+                  '<div class="form-2"><div class="field"><label>Yönetici Tel (Kurye SMS Özeti)</label><input id="prCrMgrPhone" value="' + esc(st.pricing.courierManagerPhone || '') + '" placeholder="+993 65 00 00 00" /></div><div class="field"><label>Nakit Teslim Kodları</label><button type="button" class="btn blue" data-nav="fleet" data-flsub="payroll" style="height:36px;justify-content:center;">Bordro & Özel Kod Merkezi →</button></div></div>' +
                   '<div style="display:flex;justify-content:flex-end;margin-top:auto;"><button type="button" class="btn pri" id="saveDeliveryRatesBtn">Kaydet</button></div>' +
                 '</div>' +
                 '<div class="disp-card" style="min-height:0;gap:9px;">' +
@@ -9107,9 +9108,8 @@
         { t:'Müşteriler — Yorum Moderasyonu', kw:'yorum puan düşük gizle', tab:'customers', sub:['custSub','reviews'] },
         { t:'Müşteriler — Kara Liste & Fraud', kw:'engel kara liste suistimal', tab:'customers', sub:['custSub','blacklist'] },
         { t:'Filo — Aktif Kuryeler', kw:'kurye gps batarya', tab:'fleet', sub:['fleetSub','live'] },
-        { t:'Filo — Nakit Teslim & Kasa Merkezi', kw:'nakit teslim kasa kod toplu onay', tab:'fleet', sub:['fleetSub','cashbox'] },
+        { t:'Filo — Bordro & Nakit Teslim', kw:'nakit teslim kasa kod toplu onay bordro maaş avans kesinti', tab:'fleet', sub:['fleetSub','payroll'] },
         { t:'Filo — Dükkan Kurye Onayı', kw:'özel kurye onay', tab:'fleet', sub:['fleetSub','store_cr'] },
-        { t:'Filo — Kurye Hakediş & Bordro', kw:'bordro maaş avans pdf', tab:'fleet', sub:['fleetSub','payroll'] },
         { t:'Finans — Hakediş & Ödeme', kw:'ödeme dekont dükkan', tab:'finance', sub:['finSub','payouts'] },
         { t:'Finans — Surge, Oranlar, Yönetici Tel & Giderler', kw:'surge komisyon kurye telefon pin gider', tab:'finance', sub:['finSub','pricing'] },
         { t:'Finans — Lansman (%0), Mahsup & Ay Kilidi', kw:'lansman ücretsiz mahsup kilit', tab:'finance', sub:['finSub','adv'] },
@@ -9231,7 +9231,7 @@
                       (slaDelayedCnt ? '<button type="button" class="hq-dd-item danger" id="topSlaJumpBtn"><span>SLA 40+ dk Geciken Sipariş</span><b>' + slaDelayedCnt + '</b></button>' : '') +
                       (radAlertCnt ? '<button type="button" class="hq-dd-item danger" id="topTelemetryBtn"><span>Radar & Telemetri Alarmı</span><b>' + radAlertCnt + '</b></button>' : '') +
                       (pendingTotal ? '<button type="button" class="hq-dd-item" data-nav="stores" data-ssub="' + (pendingProfileStores().length ? 'profiles' : (pendingAppList().length ? 'apps' : 'approval')) + '"><span>Bekleyen Dükkan / Ürün Onayı</span><b>' + pendingTotal + '</b></button>' : '') +
-                      (pendCashHandoversBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="cashbox"><span>Kurye Nakit Teslim Talebi</span><b>' + pendCashHandoversBadge + '</b></button>' : '') +
+                      (pendCashHandoversBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="payroll"><span>Kurye Nakit Teslim Talebi</span><b>' + pendCashHandoversBadge + '</b></button>' : '') +
                       (pendStCrBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="store_cr"><span>Dükkan Özel Kurye Onayı</span><b>' + pendStCrBadge + '</b></button>' : '') +
                       (pendCrAppsBadge ? '<button type="button" class="hq-dd-item" data-nav="fleet" data-flsub="candidates"><span>Bekleyen Kurye Başvurusu</span><b>' + pendCrAppsBadge + '</b></button>' : '') +
                       (!bellTotal ? '<div style="padding:10px;font-size:12px;color:var(--sub);text-align:center;">Acil bildirim veya bekleyen onay yok.</div>' : '') +
@@ -10039,9 +10039,9 @@
         if (el('[data-gen-cr-code]')) { generateCourierHandoverCode(el('[data-gen-cr-code]').getAttribute('data-gen-cr-code')); return; }
         if (el('[data-direct-settle-cr]')) { settleCouriersDirectly(el('[data-direct-settle-cr]').getAttribute('data-direct-settle-cr')); return; }
         if (el('#bulkSettleAllCouriersBtn')) {
-          const openCnt = buildCourierCashboxRows().filter(r => r.systemCash > 0 || r.pendingReq || r.delivCnt > 0).length;
-          if (!openCnt) { toast('Teslim alınacak açık kasa bulunmuyor'); return; }
-          openZoneConfirmModal('Tüm Kasaları Toplu Teslim Al', '<b>' + openCnt + ' kuryenin</b> açık nakit kasası teslim alınmış olarak işaretlenecek ve kuryelerin ekranlarındaki zimmet otomatik sıfırlanacaktır.', 'Hepsini Teslim Al & Sıfırla', 'ok', () => settleCouriersDirectly('ALL'));
+          const openCnt = buildCourierPayroll().filter(r => r.cashHeld > 0 || r.pendingReq || (!r.paid && Math.abs(r.net) > 0.01)).length;
+          if (!openCnt) { toast('Teslim alınacak veya kapatılacak açık kasa bulunmuyor'); return; }
+          openZoneConfirmModal('Tüm Kasaları Toplu Kapat', '<b>' + openCnt + ' kuryenin</b> açık nakit kasası ve bordro bakiyesi kapatılacak, kuryelerin ekranlarındaki zimmet otomatik sıfırlanacaktır.', 'Hepsini Kapat & Sıfırla', 'ok', () => settleCouriersDirectly('ALL'));
           return;
         }
         if (el('[data-ssub]')) { st.storeSub = el('[data-ssub]').getAttribute('data-ssub'); render(); return; }
@@ -10319,6 +10319,7 @@
           st.pricing.courierBaseFee = Number($('prCrBase')?.value || 8);
           st.pricing.courierRainBonus = Number($('prCrRain')?.value || 4);
           st.pricing.courierManagerPhone = ($('prCrMgrPhone')?.value || '').trim();
+          delete st.pricing.shiftResetPin;
           saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing);
           addAudit('Teslimat & Kurye Tarifeleri', 'Surge ' + st.pricing.surgeMult + '× · Kurye ' + fmt(st.pricing.courierBaseFee));
           toast('Teslimat ve kurye tarifeleri kaydedildi'); render(); return;
@@ -11345,17 +11346,40 @@
             isCollect ? 'Nakit Tahsil Edildi' : 'Nakit Ödendi',
             'Örn: Nakit elden veya Havale #123',
             recTxt => {
+              const now = Date.now();
+              const actor = st.user?.name || 'Admin';
               const cur = st.crAdjustments[r.adjKey] || { adv: r.adv, pen: r.pen };
-              st.crAdjustments[r.adjKey] = { ...cur, paid: true, paidAt: Date.now(), receipt: recTxt };
+              st.crAdjustments[r.adjKey] = { ...cur, paid: true, paidAt: now, receipt: recTxt };
               saveJSON(K.CR_ADJ, st.crAdjustments); bridgePublish('cr_adjustments', st.crAdjustments);
               const codKey = 'cr_' + r.c.name;
               st.codSettled[codKey] = +(Number(st.codSettled[codKey] || 0) - r.net).toFixed(2);
               saveJSON(K.COD_SETTLED, st.codSettled); bridgePublish('cod_settled', st.codSettled);
-              st.crPayoutHistory.unshift({ id:'cpay_'+Date.now(), courierId:r.c.id, courierName:r.c.name, periodKey:r.rng.key, periodLabel:r.rng.label, cnt:r.cnt, net:r.net, receipt:recTxt, ts:Date.now() });
+              st.crPayoutHistory.unshift({ id:'cpay_'+now, courierId:r.c.id, courierName:r.c.name, periodKey:r.rng.key, periodLabel:r.rng.label, cnt:r.cnt, net:r.net, receipt:recTxt, ts:now });
               st.crPayoutHistory = st.crPayoutHistory.slice(0, 120);
               saveJSON('sarga_hq_cr_pay_hist_v5', st.crPayoutHistory); bridgePublish('cr_payout_history', st.crPayoutHistory);
+              // Also zero the courier's live cashbox and close any pending handover request
+              const nextZeros = { ...(st.shiftZeros || {}), [r.cid]: now };
+              if (r.phKey) nextZeros['ph:' + r.phKey] = now;
+              st.shiftZeros = nextZeros;
+              st.cashHandovers = [
+                {
+                  id: 'ch_' + now + '_' + Math.random().toString(36).slice(2, 6),
+                  courierId: r.cid, courierName: r.c.name, phone: r.c.phone || '', city: r.c.city || 'Balkanabat',
+                  storeId: '', storeName: '', amount: +Number(r.cashHeld || absNet).toFixed(2),
+                  grossCash: +Number(r.cashHeld || 0).toFixed(2), storePaid: 0, deliveredCount: r.cnt,
+                  code: 'KT-' + String(Math.floor(100000 + Math.random() * 900000)),
+                  status: 'approved', method: 'payroll', ts: now, approvedAt: now, approvedBy: actor
+                },
+                ...(st.cashHandovers || []).map(h => (h.status === 'pending' && (String(h.courierId) === r.cid || (r.phKey && cleanPh(h.phone || '') === r.phKey))) ? { ...h, status: 'approved', approvedAt: now, approvedBy: actor } : h)
+              ].slice(0, 250);
+              saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros);
+              saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
+              publishHandoverConfigKeys([
+                ['courier_shift_zeros', st.shiftZeros],
+                ['courier_cash_handovers', st.cashHandovers]
+              ]);
               addAudit(isCollect ? 'Kurye Farkı Tahsil Edildi' : 'Kurye Bordro Ödendi', r.c.name + ' · ' + r.rng.label + ' · ' + fmt(absNet) + ' (' + recTxt + ')');
-              toast(r.c.name + (isCollect ? ' tahsilatı kaydedildi' : ' bordro ödemesi kaydedildi')); render();
+              toast(r.c.name + (isCollect ? ' tahsilatı kaydedildi — kurye kasası sıfırlandı' : ' bordro ödemesi kaydedildi — kurye kasası sıfırlandı')); render();
             }
           ); return;
         }
@@ -11637,6 +11661,7 @@
           st.pricing.courierRainBonus = Number($('prCrRain')?.value || 4); st.pricing.refReward = Number($('prRefRew').value || 15);
           st.pricing.refMinOrder = Number($('prRefMin').value || 40);
           st.pricing.courierManagerPhone = ($('prCrMgrPhone')?.value || '').trim();
+          delete st.pricing.shiftResetPin;
           saveJSON(K.PRICING, st.pricing); bridgePublish('pricing', st.pricing);
           addAudit('Fiyatlandırma / Surge', 'Surge ' + st.pricing.surgeMult + '× • Ücretsiz >' + st.pricing.freeDelivOver);
           toast('Fiyatlandırma ve finans kuralları yayınlandı'); render(); return;
@@ -13016,17 +13041,40 @@
             isCollect ? 'Nakit Tahsil Edildi' : 'Nakit Ödendi',
             'Örn: Nakit elden veya Havale #123',
             recTxt => {
+              const now = Date.now();
+              const actor = st.user?.name || 'Admin';
               const cur = st.crAdjustments[r.adjKey] || { adv: r.adv, pen: r.pen };
-              st.crAdjustments[r.adjKey] = { ...cur, paid: true, paidAt: Date.now(), receipt: recTxt };
+              st.crAdjustments[r.adjKey] = { ...cur, paid: true, paidAt: now, receipt: recTxt };
               saveJSON(K.CR_ADJ, st.crAdjustments); bridgePublish('cr_adjustments', st.crAdjustments);
               const codKey = 'cr_' + r.c.name;
               st.codSettled[codKey] = +(Number(st.codSettled[codKey] || 0) - r.net).toFixed(2);
               saveJSON(K.COD_SETTLED, st.codSettled); bridgePublish('cod_settled', st.codSettled);
-              st.crPayoutHistory.unshift({ id:'cpay_'+Date.now(), courierId:r.c.id, courierName:r.c.name, periodKey:r.rng.key, periodLabel:r.rng.label, cnt:r.cnt, net:r.net, receipt:recTxt, ts:Date.now() });
+              st.crPayoutHistory.unshift({ id:'cpay_'+now, courierId:r.c.id, courierName:r.c.name, periodKey:r.rng.key, periodLabel:r.rng.label, cnt:r.cnt, net:r.net, receipt:recTxt, ts:now });
               st.crPayoutHistory = st.crPayoutHistory.slice(0, 120);
               saveJSON('sarga_hq_cr_pay_hist_v5', st.crPayoutHistory); bridgePublish('cr_payout_history', st.crPayoutHistory);
+              // Also zero the courier's live cashbox and close any pending handover request
+              const nextZeros = { ...(st.shiftZeros || {}), [r.cid]: now };
+              if (r.phKey) nextZeros['ph:' + r.phKey] = now;
+              st.shiftZeros = nextZeros;
+              st.cashHandovers = [
+                {
+                  id: 'ch_' + now + '_' + Math.random().toString(36).slice(2, 6),
+                  courierId: r.cid, courierName: r.c.name, phone: r.c.phone || '', city: r.c.city || 'Balkanabat',
+                  storeId: '', storeName: '', amount: +Number(r.cashHeld || absNet).toFixed(2),
+                  grossCash: +Number(r.cashHeld || 0).toFixed(2), storePaid: 0, deliveredCount: r.cnt,
+                  code: 'KT-' + String(Math.floor(100000 + Math.random() * 900000)),
+                  status: 'approved', method: 'payroll', ts: now, approvedAt: now, approvedBy: actor
+                },
+                ...(st.cashHandovers || []).map(h => (h.status === 'pending' && (String(h.courierId) === r.cid || (r.phKey && cleanPh(h.phone || '') === r.phKey))) ? { ...h, status: 'approved', approvedAt: now, approvedBy: actor } : h)
+              ].slice(0, 250);
+              saveJSON('sarga_hq_shift_zeros_v5', st.shiftZeros);
+              saveJSON('sarga_hq_cash_handovers_v5', st.cashHandovers);
+              publishHandoverConfigKeys([
+                ['courier_shift_zeros', st.shiftZeros],
+                ['courier_cash_handovers', st.cashHandovers]
+              ]);
               addAudit(isCollect ? 'Kurye Farkı Tahsil Edildi' : 'Kurye Bordro Ödendi', r.c.name + ' · ' + r.rng.label + ' · ' + fmt(absNet) + ' (' + recTxt + ')');
-              toast(r.c.name + (isCollect ? ' tahsilatı kaydedildi' : ' bordro ödemesi kaydedildi')); render();
+              toast(r.c.name + (isCollect ? ' tahsilatı kaydedildi — kurye kasası sıfırlandı' : ' bordro ödemesi kaydedildi — kurye kasası sıfırlandı')); render();
             }
           ); return;
         }
